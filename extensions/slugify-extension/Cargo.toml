@@ -1,0 +1,15 @@
+[package]
+name = "amphi-slugify-extension"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+amphi-sdk.workspace = true
+
+[lints]
+workspace = true
