@@ -1,0 +1,1 @@
+-- The command namespace is registered by the native module.
