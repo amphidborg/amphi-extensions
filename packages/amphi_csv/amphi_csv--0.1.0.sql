@@ -1,0 +1,2 @@
+-- The CSV provider has no catalog objects of its own. CREATE EXTENSION activates
+-- the provider callbacks used by CREATE EXTERNAL CONNECTION and foreign scans.
