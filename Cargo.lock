@@ -126,7 +126,7 @@ version = "0.1.0"
 [[package]]
 name = "amphi-sdk"
 version = "0.1.0"
-source = "git+https://github.com/amphidborg/amphi-sdk?tag=v0.1.1#48254354a6d5ca74a20c5103b7bf153a731e5920"
+source = "git+https://github.com/amphidborg/amphi-sdk?tag=v0.1.2#8d278790701bc261d4c0ff83abbe08a05fd6296a"
 dependencies = [
  "serde_json",
 ]
