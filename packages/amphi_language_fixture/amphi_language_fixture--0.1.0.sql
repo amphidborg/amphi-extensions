@@ -1,0 +1,1 @@
+-- The fixture contributes a native procedural language registration.
