@@ -1,0 +1,6 @@
+name = "amphi_gis"
+version = "0.1.0"
+abi = 1
+module = "libamphi_gis.so"
+capabilities = ["types", "functions", "operators"]
+operators = ["<<:text:text:bool:point_left", ">>:text:text:bool:point_right"]
