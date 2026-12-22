@@ -113,6 +113,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "amphi-pl-host"
+version = "0.1.0"
+dependencies = [
+ "amphi-sdk",
+ "serde_json",
+]
+
+[[package]]
 name = "amphi-pl-rt"
 version = "0.1.0"
 dependencies = [

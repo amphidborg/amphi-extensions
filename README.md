@@ -13,6 +13,10 @@ GCP, OpenAI, Kubernetes, and the slugify fixture. PLAmphi remains in the core
 workspace until its parser/runtime contracts no longer depend on private engine
 crates.
 
+The `amphi-pl-host` crate is the first public language-host building block. It
+wraps the SDK's versioned JSON host service and has no dependency on Amphi core
+or its catalog. The complete PLAmphi language package is not extracted yet.
+
 Each extension package also has a SQL/manifest package under `packages/` when
 that package is ready for distribution.
 
