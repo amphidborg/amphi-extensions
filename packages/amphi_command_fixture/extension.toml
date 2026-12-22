@@ -1,0 +1,5 @@
+name = "amphi_command_fixture"
+version = "0.1.0"
+abi = 1
+module = "libamphi_command_fixture.so"
+capabilities = ["sql_commands"]
