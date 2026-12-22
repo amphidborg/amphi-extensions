@@ -1,0 +1,6 @@
+name = "amphi_fts"
+version = "0.1.0"
+abi = 1
+module = "libamphi_fts.so"
+capabilities = ["types", "functions", "operators"]
+operators = ["@@:vector:text:bool:fts_match"]
