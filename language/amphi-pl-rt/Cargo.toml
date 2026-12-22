@@ -1,0 +1,13 @@
+[package]
+name = "amphi-pl-rt"
+description = "PL/Amphi interpreter: the IR against Spi, TxCtl, and ScalarEval fakes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+amphi-pl-check = { workspace = true }
+
+[lints]
+workspace = true
