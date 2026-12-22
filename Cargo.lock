@@ -105,6 +105,14 @@ name = "amphi-pl-catalog"
 version = "0.1.0"
 
 [[package]]
+name = "amphi-pl-check"
+version = "0.1.0"
+dependencies = [
+ "amphi-pl-catalog",
+ "amphi-pl-syntax",
+]
+
+[[package]]
 name = "amphi-pl-syntax"
 version = "0.1.0"
 
