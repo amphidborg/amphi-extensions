@@ -1,0 +1,9 @@
+[package]
+name = "amphi-pl-catalog"
+description = "Public catalog metadata contract used by PLAmphi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
