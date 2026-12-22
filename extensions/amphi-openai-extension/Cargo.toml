@@ -1,0 +1,19 @@
+[package]
+name = "amphi-openai-extension"
+description = "OpenAI Responses API extension for Amphi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+amphi-sdk.workspace = true
+rustls.workspace = true
+serde_json = "1"
+webpki-roots = "1.0"
+
+[lints]
+workspace = true
