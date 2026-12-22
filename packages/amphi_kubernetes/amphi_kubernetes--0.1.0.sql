@@ -1,0 +1,1 @@
+-- Kubernetes commands and lifecycle are provided by the native SDK module.
