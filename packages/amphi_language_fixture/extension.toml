@@ -1,0 +1,5 @@
+name = "amphi_language_fixture"
+version = "0.1.0"
+abi = 1
+module = "libamphi_language_fixture.so"
+capabilities = ["languages"]
