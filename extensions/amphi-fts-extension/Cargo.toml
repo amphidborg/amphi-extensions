@@ -1,0 +1,16 @@
+[package]
+name = "amphi-fts-extension"
+description = "Full-text search native extension for Amphi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+amphi-sdk.workspace = true
+
+[lints]
+workspace = true
