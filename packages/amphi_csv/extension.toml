@@ -1,0 +1,5 @@
+name = "amphi_csv"
+version = "0.1.0"
+abi = 1
+module = "libamphi_csv.so"
+capabilities = ["providers"]
