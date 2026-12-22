@@ -1,0 +1,5 @@
+name = "amphi_audit"
+version = "0.1.0"
+abi = 1
+module = "libamphi_audit.so"
+capabilities = ["functions", "hooks"]
