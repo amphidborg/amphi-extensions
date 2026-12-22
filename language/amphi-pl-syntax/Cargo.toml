@@ -1,0 +1,8 @@
+[package]
+name = "amphi-pl-syntax"
+description = "PL/Amphi text to AST: lexer and parser (no catalog, no types resolved)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "0.1.0"
+
+[dependencies]
