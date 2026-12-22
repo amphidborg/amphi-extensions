@@ -9,7 +9,7 @@ rust-version = "1.99"
 publish = false
 
 [workspace.dependencies]
-amphi-sdk = { git = "https://github.com/amphidborg/amphi-sdk", tag = "v0.1.3" }
+amphi-sdk = { git = "https://github.com/amphidborg/amphi-sdk", tag = "v0.1.4" }
 amphi-pl-syntax = { path = "language/amphi-pl-syntax" }
 amphi-pl-catalog = { path = "language/amphi-pl-catalog" }
 amphi-pl-check = { path = "language/amphi-pl-check" }
