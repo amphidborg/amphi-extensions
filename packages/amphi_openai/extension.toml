@@ -1,0 +1,5 @@
+name = "amphi_openai"
+version = "0.1.0"
+abi = 1
+module = "libamphi_openai_extension.so"
+capabilities = ["functions", "providers"]
