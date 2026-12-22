@@ -21,6 +21,7 @@ The `amphi-pl-api` crate contains the engine-independent Rust contracts for a
 procedural language: compilation sources, SQL binding, program callbacks,
 transaction/control hosts, and catalog OID snapshots. It is the boundary used
 by the planned public PLAmphi package; it does not expose engine Rust traits.
+Its `MemCatalog` accepts only host-provided OIDs and has no OID allocator.
 
 Each extension package also has a SQL/manifest package under `packages/` when
 that package is ready for distribution.
