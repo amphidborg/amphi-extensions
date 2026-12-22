@@ -141,6 +141,16 @@ name = "amphi-pl-syntax"
 version = "0.1.0"
 
 [[package]]
+name = "amphi-plamphi"
+version = "0.1.0"
+dependencies = [
+ "amphi-pl-api",
+ "amphi-pl-check",
+ "amphi-pl-rt",
+ "amphi-pl-syntax",
+]
+
+[[package]]
 name = "amphi-sdk"
 version = "0.1.0"
 source = "git+https://github.com/amphidborg/amphi-sdk?tag=v0.1.4#3041892f36362f301676c8da682b7038d37ca5d4"

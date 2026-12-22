@@ -1,0 +1,16 @@
+[package]
+name = "amphi-plamphi"
+description = "Public PLAmphi compiler and runtime for Amphi extensions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+amphi-pl-api = { path = "../amphi-pl-api" }
+amphi-pl-check = { path = "../amphi-pl-check" }
+amphi-pl-rt = { path = "../amphi-pl-rt" }
+amphi-pl-syntax = { path = "../amphi-pl-syntax" }
+
+[lints]
+workspace = true
