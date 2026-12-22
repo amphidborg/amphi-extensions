@@ -1,0 +1,12 @@
+name = "amphi_kubernetes"
+version = "0.1.0"
+abi = 1
+module = "libamphi_kubernetes_extension.so"
+capabilities = ["sql_commands"]
+webconsole_plugin_id = "amphi-kubernetes-console"
+webconsole_plugin_name = "Kubernetes"
+webconsole_plugin_version = "0.1.0"
+webconsole_plugin_description = "Kubernetes resource views provided by amphi-kubernetes."
+webconsole_plugin_entry = "/plugins/amphi-kubernetes/index.html"
+webconsole_plugin_requirements = ["amphi_kubernetes"]
+webconsole_plugin_permissions = ["extensions.read", "query_result.register_tab", "query_result.read_selected"]
