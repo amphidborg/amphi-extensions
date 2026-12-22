@@ -101,6 +101,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "amphi-pl-api"
+version = "0.1.0"
+dependencies = [
+ "amphi-pl-catalog",
+ "amphi-pl-check",
+ "amphi-pl-rt",
+]
+
+[[package]]
 name = "amphi-pl-catalog"
 version = "0.1.0"
 

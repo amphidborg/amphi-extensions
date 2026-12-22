@@ -17,6 +17,11 @@ The `amphi-pl-host` crate is the first public language-host building block. It
 wraps the SDK's versioned JSON host service and has no dependency on Amphi core
 or its catalog. The complete PLAmphi language package is not extracted yet.
 
+The `amphi-pl-api` crate contains the engine-independent Rust contracts for a
+procedural language: compilation sources, SQL binding, program callbacks,
+transaction/control hosts, and catalog OID snapshots. It is the boundary used
+by the planned public PLAmphi package; it does not expose engine Rust traits.
+
 Each extension package also has a SQL/manifest package under `packages/` when
 that package is ready for distribution.
 

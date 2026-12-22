@@ -13,6 +13,7 @@ amphi-sdk = { git = "https://github.com/amphidborg/amphi-sdk", tag = "v0.1.4" }
 amphi-pl-syntax = { path = "language/amphi-pl-syntax" }
 amphi-pl-catalog = { path = "language/amphi-pl-catalog" }
 amphi-pl-check = { path = "language/amphi-pl-check" }
+amphi-pl-rt = { path = "language/amphi-pl-rt" }
 rustls = "0.23"
 serde_json = "1"
 webpki-roots = "1.0"

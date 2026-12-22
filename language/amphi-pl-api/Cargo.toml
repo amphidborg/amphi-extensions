@@ -1,0 +1,12 @@
+[package]
+name = "amphi-pl-api"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Engine-independent Rust contracts for Amphi procedural languages"
+license = "Apache-2.0"
+
+[dependencies]
+amphi-pl-catalog.workspace = true
+amphi-pl-check.workspace = true
+amphi-pl-rt.workspace = true
