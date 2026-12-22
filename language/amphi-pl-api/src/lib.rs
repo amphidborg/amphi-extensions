@@ -76,7 +76,10 @@ pub struct LanguageSqlCommandRequest<'a> {
 }
 
 pub trait LanguageSqlBinder {
-    fn bind_sql(&mut self, request: LanguageSqlRequest<'_>) -> Result<LanguageSqlBinding, LanguageCompileError>;
+    fn bind_sql(
+        &mut self,
+        request: LanguageSqlRequest<'_>,
+    ) -> Result<LanguageSqlBinding, LanguageCompileError>;
 
     fn bind_sql_command(
         &mut self,
@@ -151,10 +154,17 @@ pub struct LanguageTriggerColumn {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LanguageTriggerEvent { Insert, Update, Delete }
+pub enum LanguageTriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LanguageTriggerOutcome { Row(LanguageValue), Skip }
+pub enum LanguageTriggerOutcome {
+    Row(LanguageValue),
+    Skip,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LanguageTriggerIdentity<'a> {
@@ -216,7 +226,11 @@ pub trait LanguageInlineHost {
         effect: Effect,
     ) -> Result<u64, LanguageRuntimeError>;
 
-    fn transaction(&mut self, action: LanguageTransactionAction, level: u32) -> Result<(), LanguageRuntimeError>;
+    fn transaction(
+        &mut self,
+        action: LanguageTransactionAction,
+        level: u32,
+    ) -> Result<(), LanguageRuntimeError>;
     fn start_inline(&mut self) -> Result<u32, LanguageRuntimeError>;
     fn transaction_level(&mut self) -> Result<u32, LanguageRuntimeError>;
     fn check_cancel(&self) -> Result<(), LanguageRuntimeError>;
@@ -224,18 +238,42 @@ pub trait LanguageInlineHost {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LanguageTransactionAction { Begin, Commit, Rollback, Savepoint, Release, RollbackTo }
+pub enum LanguageTransactionAction {
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint,
+    Release,
+    RollbackTo,
+}
 
 pub trait LanguageFunctionHost {
-    fn execute_scalar(&self, function: u32, args: &[LanguageValue]) -> Result<LanguageValue, LanguageRuntimeError>;
-    fn execute_query(&self, sql: &str, args: &[LanguageValue], arg_types: &[Oid], result_type: Oid) -> Result<LanguageValue, LanguageRuntimeError>;
-    fn execute_command(&self, sql: &str, args: &[LanguageValue], arg_types: &[Oid]) -> Result<u64, LanguageRuntimeError>;
+    fn execute_scalar(
+        &self,
+        function: u32,
+        args: &[LanguageValue],
+    ) -> Result<LanguageValue, LanguageRuntimeError>;
+    fn execute_query(
+        &self,
+        sql: &str,
+        args: &[LanguageValue],
+        arg_types: &[Oid],
+        result_type: Oid,
+    ) -> Result<LanguageValue, LanguageRuntimeError>;
+    fn execute_command(
+        &self,
+        sql: &str,
+        args: &[LanguageValue],
+        arg_types: &[Oid],
+    ) -> Result<u64, LanguageRuntimeError>;
 }
 
 pub trait LanguageTriggerHost {
     fn check_cancel(&self) -> Result<(), LanguageRuntimeError>;
     fn notice(&mut self, severity: &str, sqlstate: &str, message: &str);
-    fn function_host(&self) -> Option<&dyn LanguageFunctionHost> { None }
+    fn function_host(&self) -> Option<&dyn LanguageFunctionHost> {
+        None
+    }
 }
 
 pub trait LanguageQueryCursor {
@@ -243,7 +281,12 @@ pub trait LanguageQueryCursor {
 }
 
 pub trait LanguageTableFunctionHost {
-    fn open_query<'a>(&'a self, sql: &str, args: &[LanguageValue], arg_types: &[Oid]) -> Result<Box<dyn LanguageQueryCursor + 'a>, LanguageRuntimeError>;
+    fn open_query<'a>(
+        &'a self,
+        sql: &str,
+        args: &[LanguageValue],
+        arg_types: &[Oid],
+    ) -> Result<Box<dyn LanguageQueryCursor + 'a>, LanguageRuntimeError>;
     fn check_cancel(&self) -> Result<(), LanguageRuntimeError>;
 }
 
@@ -252,7 +295,11 @@ pub trait LanguageInlineProgram: Send + Sync {
 }
 
 pub trait LanguageProcedureProgram: Send + Sync {
-    fn execute(&self, args: &[LanguageValue], host: &mut dyn LanguageInlineHost) -> Result<(), LanguageRuntimeError>;
+    fn execute(
+        &self,
+        args: &[LanguageValue],
+        host: &mut dyn LanguageInlineHost,
+    ) -> Result<(), LanguageRuntimeError>;
 }
 
 pub trait LanguageTableRowSource {
@@ -260,16 +307,32 @@ pub trait LanguageTableRowSource {
 }
 
 pub trait LanguageTableFunctionProgram: Send + Sync {
-    fn dependencies(&self) -> &[LanguageSqlDependency] { &[] }
-    fn open<'a>(&'a self, args: &[LanguageValue], host: &'a dyn LanguageTableFunctionHost) -> Result<Box<dyn LanguageTableRowSource + 'a>, LanguageRuntimeError>;
+    fn dependencies(&self) -> &[LanguageSqlDependency] {
+        &[]
+    }
+    fn open<'a>(
+        &'a self,
+        args: &[LanguageValue],
+        host: &'a dyn LanguageTableFunctionHost,
+    ) -> Result<Box<dyn LanguageTableRowSource + 'a>, LanguageRuntimeError>;
 }
 
 pub trait LanguageTriggerProgram: Send + Sync {
-    fn execute(&self, event: LanguageTriggerEvent, old_row: Option<&LanguageValue>, new_row: Option<&LanguageValue>, host: &mut dyn LanguageTriggerHost) -> Result<LanguageTriggerOutcome, LanguageRuntimeError>;
+    fn execute(
+        &self,
+        event: LanguageTriggerEvent,
+        old_row: Option<&LanguageValue>,
+        new_row: Option<&LanguageValue>,
+        host: &mut dyn LanguageTriggerHost,
+    ) -> Result<LanguageTriggerOutcome, LanguageRuntimeError>;
 }
 
 pub trait LanguageScalarProgram: Send + Sync {
-    fn execute(&self, args: &[LanguageValue], host: &dyn LanguageFunctionHost) -> Result<LanguageValue, LanguageRuntimeError>;
+    fn execute(
+        &self,
+        args: &[LanguageValue],
+        host: &dyn LanguageFunctionHost,
+    ) -> Result<LanguageValue, LanguageRuntimeError>;
 }
 
 pub struct LanguageHandler {
@@ -279,13 +342,30 @@ pub struct LanguageHandler {
 
 pub trait ProceduralLanguage: Send + Sync {
     fn name(&self) -> &str;
-    fn api_version(&self) -> LanguageApiVersion { LANGUAGE_API_VERSION }
+    fn api_version(&self) -> LanguageApiVersion {
+        LANGUAGE_API_VERSION
+    }
     fn validate(&self, body: &str) -> Result<(), String>;
-    fn compile_scalar(&self, source: LanguageFunctionSource<'_>) -> Result<Box<dyn LanguageScalarProgram>, LanguageCompileError>;
-    fn compile_table_function(&self, source: LanguageTableFunctionSource<'_>) -> Result<Box<dyn LanguageTableFunctionProgram>, LanguageCompileError>;
-    fn compile_procedure(&self, source: LanguageProcedureSource<'_>) -> Result<Box<dyn LanguageProcedureProgram>, LanguageCompileError>;
-    fn compile_trigger(&self, source: LanguageTriggerSource<'_>) -> Result<Box<dyn LanguageTriggerProgram>, LanguageCompileError>;
-    fn compile_inline(&self, source: LanguageInlineSource<'_>) -> Result<Box<dyn LanguageInlineProgram>, LanguageCompileError>;
+    fn compile_scalar(
+        &self,
+        source: LanguageFunctionSource<'_>,
+    ) -> Result<Box<dyn LanguageScalarProgram>, LanguageCompileError>;
+    fn compile_table_function(
+        &self,
+        source: LanguageTableFunctionSource<'_>,
+    ) -> Result<Box<dyn LanguageTableFunctionProgram>, LanguageCompileError>;
+    fn compile_procedure(
+        &self,
+        source: LanguageProcedureSource<'_>,
+    ) -> Result<Box<dyn LanguageProcedureProgram>, LanguageCompileError>;
+    fn compile_trigger(
+        &self,
+        source: LanguageTriggerSource<'_>,
+    ) -> Result<Box<dyn LanguageTriggerProgram>, LanguageCompileError>;
+    fn compile_inline(
+        &self,
+        source: LanguageInlineSource<'_>,
+    ) -> Result<Box<dyn LanguageInlineProgram>, LanguageCompileError>;
 }
 
 #[cfg(test)]
@@ -295,7 +375,10 @@ mod tests {
     struct Binder;
 
     impl LanguageSqlBinder for Binder {
-        fn bind_sql(&mut self, _request: LanguageSqlRequest<'_>) -> Result<LanguageSqlBinding, LanguageCompileError> {
+        fn bind_sql(
+            &mut self,
+            _request: LanguageSqlRequest<'_>,
+        ) -> Result<LanguageSqlBinding, LanguageCompileError> {
             Ok(LanguageSqlBinding {
                 result_type: Oid(23),
                 result_columns: vec![("value".into(), Oid(23))],
@@ -308,7 +391,10 @@ mod tests {
 
     #[test]
     fn exposes_a_versioned_public_contract() {
-        assert_eq!(LANGUAGE_API_VERSION, LanguageApiVersion { major: 1, minor: 0 });
+        assert_eq!(
+            LANGUAGE_API_VERSION,
+            LanguageApiVersion { major: 1, minor: 0 }
+        );
         let mut binder = Binder;
         let binding = binder
             .bind_sql_command(LanguageSqlCommandRequest {
@@ -322,4 +408,3 @@ mod tests {
         assert_eq!(binding.result_columns, vec![("value".into(), Oid(23))]);
     }
 }
-

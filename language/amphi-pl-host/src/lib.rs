@@ -4,8 +4,8 @@
 //! This crate deliberately contains no Amphi engine or catalog dependency, so a language
 //! package can be built in a standalone public repository.
 
-use amphi_sdk::{language_host, language_host_json, LanguageHostService};
-use serde_json::{json, Value};
+use amphi_sdk::{LanguageHostService, language_host, language_host_json};
+use serde_json::{Value, json};
 
 pub use amphi_sdk::LANGUAGE_HOST_V1;
 
@@ -17,7 +17,10 @@ pub struct HostError {
 
 impl From<amphi_sdk::Error> for HostError {
     fn from(error: amphi_sdk::Error) -> Self {
-        Self { sqlstate: error.sqlstate, message: error.message }
+        Self {
+            sqlstate: error.sqlstate,
+            message: error.message,
+        }
     }
 }
 
@@ -60,7 +63,9 @@ impl HostClient {
 
     pub fn execute_command(&self, sql: &str) -> Result<u64> {
         let response = self.call(language_host::EXECUTE_COMMAND, &json!({ "sql": sql }))?;
-        response.as_u64().ok_or_else(|| invalid_response("language host returned a non-numeric command count"))
+        response
+            .as_u64()
+            .ok_or_else(|| invalid_response("language host returned a non-numeric command count"))
     }
 
     pub fn execute_query(&self, sql: &str) -> Result<Value> {
@@ -89,7 +94,10 @@ impl HostClient {
 }
 
 fn invalid_response(message: &str) -> HostError {
-    HostError { sqlstate: "XX000".to_owned(), message: message.to_owned() }
+    HostError {
+        sqlstate: "XX000".to_owned(),
+        message: message.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -98,7 +106,9 @@ mod tests {
 
     #[test]
     fn rejects_invalid_command_count() {
-        let error = unsafe { HostClient::from_raw(std::ptr::null()) }.execute_command("").unwrap_err();
+        let error = unsafe { HostClient::from_raw(std::ptr::null()) }
+            .execute_command("")
+            .unwrap_err();
         assert_eq!(error.sqlstate, "XX000");
     }
 }
