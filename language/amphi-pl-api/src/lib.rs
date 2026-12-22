@@ -235,6 +235,17 @@ pub trait LanguageInlineHost {
     fn transaction_level(&mut self) -> Result<u32, LanguageRuntimeError>;
     fn check_cancel(&self) -> Result<(), LanguageRuntimeError>;
     fn notice(&mut self, severity: &str, sqlstate: &str, message: &str);
+    fn execute_resource_operation(
+        &mut self,
+        _resource: Oid,
+        _operation: &str,
+        _args: &[LanguageValue],
+    ) -> Result<LanguageValue, LanguageRuntimeError> {
+        Err(LanguageRuntimeError {
+            sqlstate: "0A000".into(),
+            message: "resource operations are unavailable in this language host".into(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
