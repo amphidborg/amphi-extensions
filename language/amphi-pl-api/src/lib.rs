@@ -7,7 +7,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-pub use amphi_pl_catalog::{Catalog, MemCatalog, Oid, TypeInfo};
+pub use amphi_pl_catalog::{
+    Attribute, Catalog, IndexInfo, MemCatalog, Oid, Relation, RelationKind, Schema, TypeInfo,
+};
 pub use amphi_pl_check::{Effect, Ty};
 pub use amphi_pl_rt::Value as LanguageValue;
 
