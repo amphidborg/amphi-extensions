@@ -370,3 +370,45 @@ impl ProceduralLanguage for PlamphiLanguage {
         Ok(Box::new(InlineProgram { ir: Arc::new(ir) }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoSql;
+    impl LanguageSqlBinder for NoSql {
+        fn bind_sql(&mut self, _request: LanguageSqlRequest<'_>) -> Result<amphi_pl_api::LanguageSqlBinding, LanguageCompileError> {
+            Err(compile_error("0A000", "SQL is not used by this test"))
+        }
+    }
+
+    struct NoHost;
+    impl LanguageFunctionHost for NoHost {
+        fn execute_scalar(&self, _function: u32, _args: &[LanguageValue]) -> Result<LanguageValue, LanguageRuntimeError> { Err(LanguageRuntimeError { sqlstate: "0A000".into(), message: "not used".into() }) }
+        fn execute_query(&self, _sql: &str, _args: &[LanguageValue], _arg_types: &[Oid], _result_type: Oid) -> Result<LanguageValue, LanguageRuntimeError> { Err(LanguageRuntimeError { sqlstate: "0A000".into(), message: "not used".into() }) }
+        fn execute_command(&self, _sql: &str, _args: &[LanguageValue], _arg_types: &[Oid]) -> Result<u64, LanguageRuntimeError> { Err(LanguageRuntimeError { sqlstate: "0A000".into(), message: "not used".into() }) }
+    }
+
+    #[test]
+    fn public_scalar_compiles_and_executes() {
+        let mut catalog = amphi_pl_api::MemCatalog::new();
+        for (oid, name) in [(16, "bool"), (20, "int8"), (21, "int2"), (23, "int4"), (25, "text"), (701, "float8"), (1700, "numeric")] {
+            catalog.insert_type(amphi_pl_api::TypeInfo { oid: Oid(oid), name: name.to_owned() }).unwrap();
+        }
+        let mut binder = NoSql;
+        let program = PlamphiLanguage.compile_scalar(LanguageFunctionSource {
+            catalog: &catalog,
+            oid: Oid(20_020),
+            native: 20_020,
+            revision: 1,
+            name: "add_one",
+            body: "return x + 1;",
+            arg_names: &["x".to_owned()],
+            arg_types: &[Oid(23)],
+            return_type: Oid(23),
+            search_path: &[],
+            sql_binder: &mut binder,
+        }).expect("public scalar should compile");
+        assert_eq!(program.execute(&[LanguageValue::Int(41)], &NoHost).unwrap(), LanguageValue::Int(42));
+    }
+}
