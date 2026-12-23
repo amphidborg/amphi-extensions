@@ -1,1 +1,1 @@
--- SLM runtime administration is provided by the native SDK module.
+CREATE FUNCTION ask(text, text, doc) RETURNS doc LANGUAGE c AS 'ask';

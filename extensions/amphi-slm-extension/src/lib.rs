@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 const PUBLIC_SCHEMA: u32 = 2200;
 const CHECK_TIMEOUT: Duration = Duration::from_millis(250);
 static HOST_SERVICE: AtomicUsize = AtomicUsize::new(0);
+static FUNCTION_HOST_SERVICE: AtomicUsize = AtomicUsize::new(0);
 
 fn error(state: &str, message: impl Into<String>) -> amphi_sdk::Error {
     amphi_sdk::Error::new(state, message)
@@ -28,6 +29,14 @@ fn host(
         return Err(error("XX000", "Amphi command host service is unavailable"));
     }
     amphi_sdk::command_host_json(service, context, operation, &request)
+}
+
+fn function_host(operation: &str, request: Value) -> amphi_sdk::Result<Value> {
+    let service = FUNCTION_HOST_SERVICE.load(Ordering::Acquire) as *const FunctionHostService;
+    if service.is_null() {
+        return Err(error("XX000", "Amphi function host service is unavailable"));
+    }
+    amphi_sdk::function_host_json(service, operation, &request)
 }
 
 fn oid(object: &Value) -> amphi_sdk::Result<u32> {
@@ -54,6 +63,10 @@ fn field_text(object: &Value, name: &str) -> Option<String> {
             .map(str::to_owned)
             .or_else(|| value.as_i64().map(|v| v.to_string()))
     })
+}
+
+fn field_i64(object: &Value, name: &str) -> Option<i64> {
+    field(object, name).and_then(Value::as_i64)
 }
 
 fn valid_name(value: &str) -> bool {
@@ -298,6 +311,109 @@ fn drop_runtime(context: *const CommandContext, name: &str) -> amphi_sdk::Result
     Ok(())
 }
 
+fn ask_impl(model: Text, question: Text, options: Doc) -> amphi_sdk::Result<Doc> {
+    if model.trim().is_empty() || model.len() > 63 {
+        return Err(error("22023", "SLM model name is empty or too long"));
+    }
+    if question.is_empty() || question.len() > 64 * 1024 {
+        return Err(error("54000", "SLM prompt exceeds the 64 KiB limit"));
+    }
+    function_host("check_cancel", json!({}))?;
+    let model_object = function_host(
+        "find_extension_object",
+        json!({"extension": "amphi_slm", "kind": "model", "schema": PUBLIC_SCHEMA, "name": model}),
+    )?;
+    if model_object.is_null() {
+        return Err(error("42704", format!("SLM model \"{model}\" is absent")));
+    }
+    let model_oid = oid(&model_object)?;
+    function_host(
+        "check_object_privilege",
+        json!({"oid": model_oid, "privilege": "usage"}),
+    )?;
+    if field_text(&model_object, "status").as_deref() != Some("ready") {
+        return Err(error("55000", "SLM model is not ready"));
+    }
+    let version = field_i64(&model_object, "active_version")
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .ok_or_else(|| error("55000", "SLM model has no active version"))?;
+    let runtime_name = field_text(&model_object, "runtime_name")
+        .ok_or_else(|| error("XX000", "SLM model runtime is unavailable"))?;
+    let artifact_uri = field_text(&model_object, "artifact_uri")
+        .ok_or_else(|| error("XX000", "SLM model artifact is unavailable"))?;
+    let sha256 = field_text(&model_object, "artifact_sha256")
+        .ok_or_else(|| error("XX000", "SLM model hash is unavailable"))?;
+    let runtime = function_host(
+        "find_extension_object",
+        json!({"extension": "amphi_slm", "kind": "runtime", "schema": PUBLIC_SCHEMA, "name": runtime_name}),
+    )?;
+    if runtime.is_null() {
+        return Err(error("42704", "SLM model runtime is absent"));
+    }
+    let socket = field_text(&runtime, "socket")
+        .ok_or_else(|| error("XX000", "SLM runtime socket is unavailable"))?;
+    let request_id = format!("slm-ask-{model_oid}-{version}");
+    let request = amphi_slm_protocol::WorkerRequest {
+        protocol: PROTOCOL_VERSION,
+        request_id: request_id.clone(),
+        operation: "generate".into(),
+        model: Some(amphi_slm_protocol::ModelReference {
+            oid: model_oid,
+            version,
+            artifact_uri,
+            sha256,
+        }),
+        payload: json!({"prompt": question, "options": options}),
+    };
+    let mut stream = UnixStream::connect(&socket)
+        .map_err(|value| error("08001", format!("SLM runtime is unavailable: {value}")))?;
+    stream
+        .set_read_timeout(Some(CHECK_TIMEOUT))
+        .map_err(|value| error("08001", format!("configure SLM request timeout: {value}")))?;
+    stream
+        .set_write_timeout(Some(CHECK_TIMEOUT))
+        .map_err(|value| error("08001", format!("configure SLM request timeout: {value}")))?;
+    let response = send_request(&mut stream, &request)
+        .map_err(|value| error("08001", format!("SLM request failed: {value}")))?;
+    if response.request_id != request_id || response.protocol != PROTOCOL_VERSION {
+        return Err(error("0A000", "SLM runtime protocol is incompatible"));
+    }
+    if !response.ok {
+        return Err(error(
+            "58000",
+            response
+                .error
+                .map(|value| value.message)
+                .unwrap_or_else(|| "SLM worker rejected generation".into()),
+        ));
+    }
+    let result = response.result.unwrap_or(Value::Null);
+    let answer = result
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| error("58000", "SLM worker response has no text"))?;
+    function_host("check_cancel", json!({}))?;
+    Ok(json!({
+        "answer": answer,
+        "model": model,
+        "version": version,
+        "citations": [],
+        "usage": {
+            "input_tokens": result.get("input_tokens").cloned().unwrap_or(json!(0)),
+            "output_tokens": result.get("output_tokens").cloned().unwrap_or(json!(0))
+        },
+        "warnings": []
+    }))
+}
+
+amphi_function!(
+    ask_abi,
+    pub fn ask(model: Text, question: Text, options: Doc) -> Doc {
+        ask_impl(model, question, options)
+    }
+);
+
 fn run(context: *const CommandContext, command: &str) -> amphi_sdk::Result<()> {
     let words = normalized(tokenize(command)?);
     match words.as_slice() {
@@ -371,5 +487,13 @@ pub extern "C" fn amphi_extension_init(host: *const Host, loader: *mut Loader) -
         return -1;
     }
     HOST_SERVICE.store(service as usize, Ordering::Release);
+    let function_service = get_service(b"amphi.function.host\0".as_ptr().cast(), 1);
+    if function_service.is_null() {
+        return -1;
+    }
+    FUNCTION_HOST_SERVICE.store(function_service as usize, Ordering::Release);
+    if register_functions(host, loader, &[ask_abi::DEFINITION]) != 0 {
+        return -1;
+    }
     register_commands(host, loader, &[&slm_command::DEFINITION])
 }
