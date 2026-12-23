@@ -159,6 +159,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "amphi-slm-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "amphi-slm-worker"
+version = "0.1.0"
+dependencies = [
+ "amphi-slm-protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "amphi-slugify-extension"
 version = "0.1.0"
 dependencies = [
