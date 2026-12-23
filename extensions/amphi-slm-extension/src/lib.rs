@@ -848,3 +848,31 @@ pub extern "C" fn amphi_extension_init(host: *const Host, loader: *mut Loader) -
     }
     register_commands(host, loader, &[&slm_command::DEFINITION])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_and_runtime_names_have_a_bounded_identifier_contract() {
+        assert!(valid_name("support_bot"));
+        assert!(valid_name("runtime-1"));
+        assert!(!valid_name(""));
+        assert!(!valid_name("1runtime"));
+        assert!(!valid_name(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn runtime_socket_must_be_absolute_and_nul_free() {
+        assert!(valid_socket("/run/amphi/slm.sock"));
+        assert!(!valid_socket("relative.sock"));
+        assert!(!valid_socket("/run/amphi/\0slm.sock"));
+    }
+
+    #[test]
+    fn artifact_paths_cannot_escape_or_use_absolute_components() {
+        assert!(resolve_artifact("/tmp/model.gguf").is_err());
+        assert!(resolve_artifact("../model.gguf").is_err());
+        assert!(resolve_artifact("./model.gguf").is_err());
+    }
+}
