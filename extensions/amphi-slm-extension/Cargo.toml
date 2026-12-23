@@ -1,0 +1,18 @@
+[package]
+name = "amphi-slm-extension"
+description = "Administrative Amphi SLM extension"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+amphi-sdk.workspace = true
+amphi-slm-protocol = { path = "../amphi-slm-protocol" }
+serde_json = "1"
+
+[lints]
+workspace = true

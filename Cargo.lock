@@ -159,6 +159,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "amphi-slm-extension"
+version = "0.1.0"
+dependencies = [
+ "amphi-sdk",
+ "amphi-slm-protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "amphi-slm-protocol"
 version = "0.1.0"
 dependencies = [
