@@ -1,6 +1,9 @@
 #![allow(unsafe_code)]
 
+use std::fs::File;
+use std::io::Read;
 use std::os::unix::net::UnixStream;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -9,9 +12,11 @@ use amphi_slm_protocol::{
     PROTOCOL_VERSION, REQUIRED_RUNTIME_CAPABILITIES, health_request, send_request,
 };
 use serde_json::{Value, json};
+use sha2::Digest;
 
 const PUBLIC_SCHEMA: u32 = 2200;
 const CHECK_TIMEOUT: Duration = Duration::from_millis(250);
+const MODEL_STORE_ENV: &str = "AMPHI_SLM_MODEL_STORE";
 static HOST_SERVICE: AtomicUsize = AtomicUsize::new(0);
 static FUNCTION_HOST_SERVICE: AtomicUsize = AtomicUsize::new(0);
 
@@ -82,6 +87,92 @@ fn valid_socket(value: &str) -> bool {
     value.starts_with('/') && value.len() <= 4096 && !value.as_bytes().contains(&0)
 }
 
+fn model_store_root() -> amphi_sdk::Result<PathBuf> {
+    let value = std::env::var(MODEL_STORE_ENV).map_err(|_| {
+        error(
+            "53400",
+            format!("SLM model store is not configured; set {MODEL_STORE_ENV}"),
+        )
+    })?;
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(error("22023", "SLM model store must be an absolute path"));
+    }
+    let metadata = std::fs::metadata(&path)
+        .map_err(|value| error("58P01", format!("SLM model store is unavailable: {value}")))?;
+    if !metadata.is_dir() {
+        return Err(error("22023", "SLM model store is not a directory"));
+    }
+    std::fs::canonicalize(path).map_err(|value| {
+        error(
+            "58P01",
+            format!("SLM model store cannot be resolved: {value}"),
+        )
+    })
+}
+
+fn resolve_artifact(uri: &str) -> amphi_sdk::Result<(PathBuf, PathBuf)> {
+    if uri.is_empty()
+        || uri.len() > 1024
+        || Path::new(uri)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(error(
+            "22023",
+            "SLM artifact must be a relative path without . or .. components",
+        ));
+    }
+    let root = model_store_root()?;
+    let artifact = std::fs::canonicalize(root.join(uri))
+        .map_err(|value| error("58P01", format!("SLM artifact is unavailable: {value}")))?;
+    if !artifact.starts_with(&root) {
+        return Err(error(
+            "42501",
+            "SLM artifact escapes the configured model store",
+        ));
+    }
+    if !std::fs::metadata(&artifact)
+        .map_err(|value| error("58P01", format!("SLM artifact cannot be read: {value}")))?
+        .is_file()
+    {
+        return Err(error("22023", "SLM artifact must be a regular file"));
+    }
+    Ok((
+        artifact.clone(),
+        PathBuf::from(format!("{}.manifest.json", artifact.display())),
+    ))
+}
+
+fn sha256_file(path: &Path) -> amphi_sdk::Result<(String, u64)> {
+    let mut file =
+        File::open(path).map_err(|value| error("58P01", format!("open SLM artifact: {value}")))?;
+    let mut digest = sha2::Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut size = 0_u64;
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|value| error("58030", format!("read SLM artifact: {value}")))?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+        size = size.saturating_add(count as u64);
+    }
+    Ok((format!("{:x}", digest.finalize()), size))
+}
+
+#[derive(serde::Deserialize)]
+struct ModelManifest {
+    manifest_version: u32,
+    format: String,
+    task: String,
+    sha256: String,
+    size_bytes: u64,
+    tokenizer: String,
+}
+
 fn tokenize(command: &str) -> amphi_sdk::Result<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -126,7 +217,20 @@ fn normalized(tokens: Vec<String>) -> Vec<String> {
             if index == 0
                 || matches!(
                     value.to_ascii_uppercase().as_str(),
-                    "REGISTER" | "RUNTIME" | "SOCKET" | "CHECK" | "ALTER" | "DROP"
+                    "REGISTER"
+                        | "RUNTIME"
+                        | "SOCKET"
+                        | "CHECK"
+                        | "ALTER"
+                        | "DROP"
+                        | "MODEL"
+                        | "ARTIFACT"
+                        | "FORMAT"
+                        | "TASK"
+                        | "PUBLISH"
+                        | "VERSION"
+                        | "SET"
+                        | "ACTIVE"
                 )
             {
                 value.to_ascii_uppercase()
@@ -311,6 +415,216 @@ fn drop_runtime(context: *const CommandContext, name: &str) -> amphi_sdk::Result
     Ok(())
 }
 
+fn create_model(
+    context: *const CommandContext,
+    name: &str,
+    runtime_name: &str,
+    artifact_uri: &str,
+    format: &str,
+    task: &str,
+) -> amphi_sdk::Result<()> {
+    if !valid_name(name) || !valid_name(runtime_name) {
+        return Err(error("42602", "invalid SLM model or runtime name"));
+    }
+    if !format.eq_ignore_ascii_case("GGUF") || !task.eq_ignore_ascii_case("GENERATION") {
+        return Err(error(
+            "0A000",
+            "SLM MVP supports only GGUF GENERATION models",
+        ));
+    }
+    let _ = model_store_root()?;
+    let runtime = find_runtime(context, runtime_name)?;
+    let object = host(
+        context,
+        "create_object",
+        json!({
+            "kind": "model", "schema": PUBLIC_SCHEMA, "name": name, "format_version": 1,
+            "restore_sql": format!("EXTENSION slm REGISTER MODEL {name} RUNTIME {runtime_name} ARTIFACT '{}' FORMAT GGUF TASK GENERATION", artifact_uri.replace('\'', "''")),
+            "fields": [
+                {"name": "version", "value": 1},
+                {"name": "runtime_name", "value": runtime_name},
+                {"name": "artifact_uri", "value": artifact_uri},
+                {"name": "format", "value": "GGUF"},
+                {"name": "task", "value": "generation"},
+                {"name": "status", "value": "registered"},
+                {"name": "artifact_sha256", "value": ""},
+                {"name": "artifact_size", "value": 0},
+                {"name": "manifest_version", "value": 0},
+                {"name": "published_version", "value": 0},
+                {"name": "active_version", "value": 0}
+            ],
+            "dependencies": [oid(&runtime)?]
+        }),
+    )?;
+    host(
+        context,
+        "set_object_comment",
+        json!({"oid": oid(&object)?, "comment": "SLM model"}),
+    )?;
+    host(
+        context,
+        "set_object_tag",
+        json!({"oid": oid(&object)?, "key": "slm", "value": "model"}),
+    )?;
+    Ok(())
+}
+
+fn check_model(context: *const CommandContext, name: &str) -> amphi_sdk::Result<()> {
+    let object = host(
+        context,
+        "find_object",
+        json!({"extension": "amphi_slm", "kind": "model", "schema": PUBLIC_SCHEMA, "name": name}),
+    )?;
+    if object.is_null() {
+        return Err(error("42704", format!("SLM model \"{name}\" is absent")));
+    }
+    host(
+        context,
+        "check_object_privilege",
+        json!({"oid": oid(&object)?, "privilege": "usage"}),
+    )?;
+    let runtime_name = field_text(&object, "runtime_name")
+        .ok_or_else(|| error("XX000", "SLM model runtime is absent"))?;
+    let runtime = find_runtime(context, &runtime_name)?;
+    check_runtime(context, &runtime_name)?;
+    let socket = field_text(&runtime, "socket")
+        .ok_or_else(|| error("XX000", "SLM runtime socket is absent"))?;
+    let artifact_uri = field_text(&object, "artifact_uri")
+        .ok_or_else(|| error("XX000", "SLM model artifact is absent"))?;
+    let (artifact, manifest_path) = resolve_artifact(&artifact_uri)?;
+    let manifest_bytes = std::fs::read(&manifest_path).map_err(|value| {
+        error(
+            "58P01",
+            format!("SLM model manifest is unavailable: {value}"),
+        )
+    })?;
+    let manifest: ModelManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|value| error("22023", format!("invalid SLM model manifest: {value}")))?;
+    if manifest.manifest_version == 0
+        || !manifest.format.eq_ignore_ascii_case("GGUF")
+        || !manifest.task.eq_ignore_ascii_case("GENERATION")
+        || manifest.tokenizer.trim().is_empty()
+        || manifest.sha256.len() != 64
+        || !manifest.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(error("22023", "SLM model manifest is incompatible"));
+    }
+    let (actual_hash, actual_size) = sha256_file(&artifact)?;
+    if actual_hash != manifest.sha256 || actual_size != manifest.size_bytes {
+        return Err(error(
+            "22023",
+            "SLM model artifact hash or size does not match manifest",
+        ));
+    }
+    let model = amphi_slm_protocol::ModelReference {
+        oid: oid(&object)?,
+        version: 1,
+        artifact_uri: artifact_uri.clone(),
+        sha256: actual_hash.clone(),
+    };
+    for operation in ["load", "unload"] {
+        let mut stream = UnixStream::connect(&socket)
+            .map_err(|value| error("08001", format!("SLM runtime is unavailable: {value}")))?;
+        let request = amphi_slm_protocol::WorkerRequest {
+            protocol: PROTOCOL_VERSION,
+            request_id: format!("model-check-{}-{operation}", oid(&object)?),
+            operation: operation.into(),
+            model: Some(model.clone()),
+            payload: json!({}),
+        };
+        let response = send_request(&mut stream, &request)
+            .map_err(|value| error("08001", format!("SLM model check failed: {value}")))?;
+        if !response.ok || response.request_id != request.request_id {
+            return Err(error("0A000", "SLM worker rejected model load/unload"));
+        }
+    }
+    let fields = updated_fields(
+        &object,
+        &[
+            ("status", json!("ready")),
+            ("artifact_sha256", json!(actual_hash)),
+            ("artifact_size", json!(actual_size as i64)),
+            ("manifest_version", json!(manifest.manifest_version as i64)),
+        ],
+    )?;
+    host(
+        context,
+        "alter_object",
+        json!({"oid": oid(&object)?, "format_version": 1, "fields": fields, "dependencies": object.get("dependencies").cloned().unwrap_or_else(|| json!([]))}),
+    )?;
+    Ok(())
+}
+
+fn drop_model(context: *const CommandContext, name: &str) -> amphi_sdk::Result<()> {
+    let object = host(
+        context,
+        "find_object",
+        json!({"extension": "amphi_slm", "kind": "model", "schema": PUBLIC_SCHEMA, "name": name}),
+    )?;
+    if object.is_null() {
+        return Err(error("42704", format!("SLM model \"{name}\" is absent")));
+    }
+    host(
+        context,
+        "check_object_privilege",
+        json!({"oid": oid(&object)?, "privilege": "usage"}),
+    )?;
+    host(context, "drop_object", json!({"oid": oid(&object)?}))?;
+    Ok(())
+}
+
+fn set_model_version(
+    context: *const CommandContext,
+    name: &str,
+    version: &str,
+    active: bool,
+) -> amphi_sdk::Result<()> {
+    let version = version
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| error("22023", "SLM model version must be positive"))?;
+    let object = host(
+        context,
+        "find_object",
+        json!({"extension": "amphi_slm", "kind": "model", "schema": PUBLIC_SCHEMA, "name": name}),
+    )?;
+    if object.is_null() {
+        return Err(error("42704", format!("SLM model \"{name}\" is absent")));
+    }
+    host(
+        context,
+        "check_object_privilege",
+        json!({"oid": oid(&object)?, "privilege": "usage"}),
+    )?;
+    if field_i64(&object, "version") != Some(version) {
+        return Err(error("42704", "SLM model version is absent"));
+    }
+    if active && field_i64(&object, "published_version") != Some(version) {
+        return Err(error(
+            "55000",
+            "only a published SLM model version can become active",
+        ));
+    }
+    let fields = updated_fields(
+        &object,
+        &[(
+            if active {
+                "active_version"
+            } else {
+                "published_version"
+            },
+            json!(version),
+        )],
+    )?;
+    host(
+        context,
+        "alter_object",
+        json!({"oid": oid(&object)?, "format_version": 1, "fields": fields, "dependencies": object.get("dependencies").cloned().unwrap_or_else(|| json!([]))}),
+    )?;
+    Ok(())
+}
+
 fn ask_impl(model: Text, question: Text, options: Doc) -> amphi_sdk::Result<Doc> {
     if model.trim().is_empty() || model.len() > 63 {
         return Err(error("22023", "SLM model name is empty or too long"));
@@ -433,7 +747,44 @@ fn run(context: *const CommandContext, command: &str) -> amphi_sdk::Result<()> {
         [drop, runtime, name] if drop == "DROP" && runtime == "RUNTIME" => {
             drop_runtime(context, name)
         }
-        _ => Err(error("42601", "expected REGISTER/CHECK/ALTER/DROP RUNTIME")),
+        [
+            register,
+            model,
+            name,
+            runtime,
+            runtime_name,
+            artifact,
+            uri,
+            format,
+            model_format,
+            task,
+            model_task,
+        ] if register == "REGISTER"
+            && model == "MODEL"
+            && runtime == "RUNTIME"
+            && artifact == "ARTIFACT"
+            && format == "FORMAT"
+            && task == "TASK" =>
+        {
+            create_model(context, name, runtime_name, uri, model_format, model_task)
+        }
+        [check, model, name] if check == "CHECK" && model == "MODEL" => check_model(context, name),
+        [publish, model, name, version_key, version]
+            if publish == "PUBLISH" && model == "MODEL" && version_key == "VERSION" =>
+        {
+            set_model_version(context, name, version, false)
+        }
+        [alter, model, name, set, active, version_key, version]
+            if alter == "ALTER"
+                && model == "MODEL"
+                && set == "SET"
+                && active == "ACTIVE"
+                && version_key == "VERSION" =>
+        {
+            set_model_version(context, name, version, true)
+        }
+        [drop, model, name] if drop == "DROP" && model == "MODEL" => drop_model(context, name),
+        _ => Err(error("42601", "expected RUNTIME or MODEL command")),
     }
 }
 

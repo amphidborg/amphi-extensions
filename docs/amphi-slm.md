@@ -1,0 +1,77 @@
+# amphi_slm MVP
+
+`amphi_slm` keeps model metadata and the SQL API in Amphi. The inference engine
+is an external worker connected through a local Unix socket. The extension does
+not embed a tensor runtime and does not load model weights into the database
+process.
+
+## Host prerequisites
+
+The host administrator must provide:
+
+1. The native `amphi_slm` package, loaded with the normal external extension
+   path and native loading enabled.
+2. The `amphi-slm-worker` executable from this repository.
+3. A worker Unix socket with an absolute path.
+4. An absolute directory in `AMPHI_SLM_MODEL_STORE`.
+
+The model store is checked when a model is registered and resolved again during
+`CHECK MODEL`. It must contain the artifact and a sibling manifest named
+`<artifact>.manifest.json`. The MVP manifest has this shape:
+
+```json
+{
+  "manifest_version": 1,
+  "format": "GGUF",
+  "task": "GENERATION",
+  "sha256": "<64 hexadecimal characters>",
+  "size_bytes": 123,
+  "tokenizer": "<non-empty identifier>"
+}
+```
+
+The artifact argument is a relative path inside the configured store. `.` and
+`..` components, absolute paths, symlink escapes, directories, missing files,
+hash mismatches, and incompatible manifests are rejected.
+
+## Lifecycle
+
+```sql
+CREATE EXTENSION amphi_slm;
+
+EXTENSION slm REGISTER RUNTIME local
+  SOCKET '/run/amphi/slm-worker.sock';
+EXTENSION slm CHECK RUNTIME local;
+
+EXTENSION slm REGISTER MODEL support_bot
+  RUNTIME local
+  ARTIFACT 'support.gguf'
+  FORMAT GGUF
+  TASK GENERATION;
+EXTENSION slm CHECK MODEL support_bot;
+EXTENSION slm PUBLISH MODEL support_bot VERSION 1;
+EXTENSION slm ALTER MODEL support_bot SET ACTIVE VERSION 1;
+```
+
+`CHECK RUNTIME` validates protocol version and the required `health`, `load`,
+`unload`, and `generate` capabilities. `CHECK MODEL` validates the artifact and
+manifest, performs worker `load`/`unload` preflight calls, and records the
+verified hash and size. `ask` only accepts a model that is ready and has an
+active version.
+
+The current Amphi function resolver exposes the installed function as
+`ask(text, text, doc)`. The intended qualified spelling `slm.ask(...)` needs a
+separate generic SQL function-schema resolution change and is not part of this
+MVP slice.
+
+```sql
+SELECT ask(
+  'support_bot',
+  'How do I reset my password?',
+  '{"temperature": 0.2, "max_tokens": 256}'::doc
+);
+```
+
+The result is a document containing `answer`, `model`, `version`, `citations`,
+`usage`, and `warnings`. A future worker transport may be remote, but the MVP
+only implements the local Unix socket transport.

@@ -13,6 +13,8 @@ crate-type = ["cdylib"]
 amphi-sdk.workspace = true
 amphi-slm-protocol = { path = "../amphi-slm-protocol" }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 
 [lints]
 workspace = true

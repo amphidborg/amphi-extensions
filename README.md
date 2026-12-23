@@ -26,6 +26,14 @@ Its `MemCatalog` accepts only host-provided OIDs and has no OID allocator.
 Each extension package also has a SQL/manifest package under `packages/` when
 that package is ready for distribution.
 
+### `amphi_slm`
+
+The SLM MVP is split into the `amphi-slm-extension` administrative package,
+the `amphi-slm-worker` process, and the versioned `amphi-slm-protocol` crate.
+The database extension is an interface and policy layer; inference remains in
+the worker process. See [`docs/amphi-slm.md`](docs/amphi-slm.md) for the host
+requirements, model manifest, and SQL lifecycle.
+
 ## License
 
 The extension source is licensed under the Apache License, Version 2.0. See
