@@ -163,6 +163,12 @@ similarity, and sends up to `top_k` chunks (default 4, maximum 16). Legacy
 snapshots without vectors use deterministic lexical fallback. `ask` returns a citation such as
 `{"knowledge":"product_facts","revision":1}`.
 
+The persisted vector snapshot also stores an 8-bit sign-LSH bucket for each
+chunk. Retrieval first considers the matching bucket and one-bit neighbors; if
+that candidate set cannot satisfy `top_k`, it falls back to the full snapshot.
+This is an approximate prefilter, not a replacement for a production HNSW/ANN
+service, and makes the fallback behavior explicit.
+
 The embedding backend is an external executable configured on the worker host:
 
 ```bash

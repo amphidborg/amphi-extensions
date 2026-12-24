@@ -23,6 +23,7 @@ const SOURCE_MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
 const ASK_MAX_CONTEXT_BYTES: usize = 256 * 1024;
 const KNOWLEDGE_MAX_CHUNK_SIZE: usize = 16 * 1024;
 const KNOWLEDGE_MAX_OVERLAP: usize = 4 * 1024;
+const KNOWLEDGE_LSH_BITS: usize = 8;
 static HOST_SERVICE: AtomicUsize = AtomicUsize::new(0);
 static FUNCTION_HOST_SERVICE: AtomicUsize = AtomicUsize::new(0);
 
@@ -818,11 +819,14 @@ fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::R
     })?;
     let vectors = embedding.get("vectors").and_then(Value::as_array).ok_or_else(|| error("58000", "SLM embedding response has no vectors"))?;
     if vectors.len() != chunk_texts.len() { return Err(error("58000", "SLM embedding count does not match knowledge chunks")); }
-    let chunks = chunk_texts.iter().zip(vectors.iter()).enumerate().map(|(index, (text, vector))| json!({"id": index + 1, "text": text, "vector": vector})).collect::<Vec<_>>();
+    let chunks = chunk_texts.iter().zip(vectors.iter()).enumerate().map(|(index, (text, vector))| {
+        let bucket = knowledge_bucket(vector)?;
+        Ok(json!({"id": index + 1, "text": text, "vector": vector, "bucket": bucket}))
+    }).collect::<amphi_sdk::Result<Vec<_>>>()?;
     let revision = field_i64(&knowledge, "revision").unwrap_or(0).saturating_add(1);
     let source_revision = field_i64(&source, "revision").unwrap_or(0);
     let (uri, path) = knowledge_snapshot_path(&model_name, name, revision)?;
-    let payload = json!({"format_version": 1, "model": model_name, "knowledge": name, "revision": revision, "source": source_name, "source_revision": source_revision, "chunk_size": chunk_size, "overlap": overlap, "chunks": chunks});
+    let payload = json!({"format_version": 1, "model": model_name, "knowledge": name, "revision": revision, "source": source_name, "source_revision": source_revision, "chunk_size": chunk_size, "overlap": overlap, "index": {"algorithm": "lsh-sign", "bits": KNOWLEDGE_LSH_BITS}, "chunks": chunks});
     let bytes = serde_json::to_vec(&payload).map_err(|value| error("XX000", format!("could not encode SLM knowledge snapshot: {value}")))?;
     if bytes.len() as u64 > SOURCE_MAX_SNAPSHOT_BYTES { return Err(error("54000", "SLM knowledge snapshot exceeds the configured size limit")); }
     let mut digest = sha2::Sha256::new(); digest.update(&bytes); let hash = format!("{:x}", digest.finalize());
@@ -1131,6 +1135,31 @@ fn knowledge_terms(value: &str) -> Vec<String> {
         .collect()
 }
 
+fn knowledge_bucket(vector: &Value) -> amphi_sdk::Result<u16> {
+    let values = vector
+        .as_array()
+        .ok_or_else(|| error("XX000", "knowledge vector must be an array"))?;
+    if values.is_empty() {
+        return Err(error("XX000", "knowledge vector is empty"));
+    }
+    let mut bucket = 0_u16;
+    for bit in 0..KNOWLEDGE_LSH_BITS {
+        let index = (bit * 13) % values.len();
+        let value = values[index]
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| error("XX000", "knowledge vector contains a non-finite value"))?;
+        if value >= 0.0 {
+            bucket |= 1 << bit;
+        }
+    }
+    Ok(bucket)
+}
+
+fn bucket_distance(left: u16, right: u16) -> u32 {
+    (left ^ right).count_ones()
+}
+
 fn knowledge_context(
     model: &str,
     knowledge_name: &str,
@@ -1165,15 +1194,28 @@ fn knowledge_context(
             payload: json!({"texts": [question]}),
         })?;
         let query = embedding.get("vectors").and_then(Value::as_array).and_then(|vectors| vectors.first()).and_then(Value::as_array).ok_or_else(|| error("58000", "SLM query embedding has no vector"))?;
-        chunks.iter().enumerate().map(|(index, chunk)| {
+        let query_bucket = knowledge_bucket(&Value::Array(query.clone()))?;
+        let has_lsh = chunks.iter().all(|chunk| chunk.get("bucket").and_then(Value::as_u64).is_some());
+        let mut candidate_indices = if has_lsh {
+            chunks.iter().enumerate().filter(|(_, chunk)| {
+                chunk.get("bucket").and_then(Value::as_u64).is_some_and(|bucket| bucket_distance(bucket as u16, query_bucket) <= 1)
+            }).map(|(index, _)| index).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if candidate_indices.len() < top_k {
+            candidate_indices = (0..chunks.len()).collect();
+        }
+        let query_values = query.iter().filter_map(Value::as_f64).collect::<Vec<_>>();
+        candidate_indices.iter().map(|index| {
+            let chunk = &chunks[*index];
             let values = chunk.get("vector").and_then(Value::as_array).ok_or_else(|| error("XX000", "knowledge chunk has no vector"))?.iter().filter_map(Value::as_f64).collect::<Vec<_>>();
             if values.len() != query.len() { return Err(error("XX000", "knowledge vector dimensions do not match query embedding")); }
-            let query_values = query.iter().filter_map(Value::as_f64).collect::<Vec<_>>();
             let dot = values.iter().zip(query_values.iter()).map(|(left, right)| left * right).sum::<f64>();
             let left_norm = values.iter().map(|value| value * value).sum::<f64>().sqrt();
             let right_norm = query_values.iter().map(|value| value * value).sum::<f64>().sqrt();
             let score = if left_norm > 0.0 && right_norm > 0.0 { dot / (left_norm * right_norm) } else { 0.0 };
-            Ok((score, index, chunk.get("text").and_then(Value::as_str).unwrap_or("")))
+            Ok((score, *index, chunk.get("text").and_then(Value::as_str).unwrap_or("")))
         }).collect::<amphi_sdk::Result<Vec<_>>>()?
     } else {
         let query_terms = knowledge_terms(question);

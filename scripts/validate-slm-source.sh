@@ -91,6 +91,11 @@ try:
             "EXTENSION slm REFRESH KNOWLEDGE product_facts;",
         ]:
             run(cluster, sql)
+        knowledge_snapshot = json.loads((pathlib.Path(model_store) / "knowledge/qwen/product_facts/revision-1.json").read_text())
+        if knowledge_snapshot.get("index") != {"algorithm": "lsh-sign", "bits": 8}:
+            raise SystemExit(f"knowledge index metadata is invalid: {knowledge_snapshot}")
+        if not knowledge_snapshot.get("chunks") or any("bucket" not in chunk for chunk in knowledge_snapshot["chunks"]):
+            raise SystemExit(f"knowledge chunks have no persisted LSH bucket: {knowledge_snapshot}")
         answer = json.loads(run(cluster, "SELECT ask('qwen', 'Which product has no stock? Answer with the exact product name from the source.', '{\"source\":\"products\",\"temperature\":0}'::doc);"))
         if "keyboard" not in answer.get("answer", "").lower():
             raise SystemExit(f"source context was not used correctly: {answer}")

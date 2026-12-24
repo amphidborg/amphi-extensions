@@ -70,3 +70,6 @@ worker host to build vectors during refresh. The command receives
 `{"texts":[...]}` on stdin and returns `{"vectors":[[...]...]}` on stdout.
 `ask` embeds the question and selects up to `top_k` chunks by cosine similarity
 (default 4, maximum 16). The extension does not download the embedding model.
+Snapshots persist an 8-bit sign-LSH bucket to prefilter candidates, with a full
+scan fallback when the bucket neighborhood is too small; a production ANN
+service remains a future option.
