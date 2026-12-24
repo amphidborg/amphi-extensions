@@ -139,11 +139,13 @@ a later extension of this contract.
 A knowledge object turns a refreshed source snapshot into bounded text chunks
 and, when an embedding backend is configured, a versioned vector index. The
 source remains the user's SQL projection; the extension owns the external
-snapshot, while the worker owns embedding execution and generation.
+snapshots and combined index, while the worker owns embedding execution and
+generation. Each source is refreshed independently before the knowledge
+refresh.
 
 ```sql
 EXTENSION slm REGISTER KNOWLEDGE product_facts
-    MODEL company_bot SOURCE products CHUNK_SIZE 512 OVERLAP 64;
+    MODEL company_bot SOURCES products,policies CHUNK_SIZE 512 OVERLAP 64;
 EXTENSION slm REFRESH KNOWLEDGE product_facts;
 
 SELECT ask(
@@ -162,6 +164,10 @@ At ask time, the extension embeds the question, ranks chunks by cosine
 similarity, and sends up to `top_k` chunks (default 4, maximum 16). Legacy
 snapshots without vectors use deterministic lexical fallback. `ask` returns a citation such as
 `{"knowledge":"product_facts","revision":1}`.
+
+The singular `SOURCE products` form remains supported for one source. The
+`SOURCES products,policies` form stores all source dependencies and records
+their individual revisions in the knowledge snapshot.
 
 The persisted vector snapshot also stores an 8-bit sign-LSH bucket for each
 chunk. Retrieval first considers the matching bucket and one-bit neighbors; if

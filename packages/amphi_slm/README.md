@@ -58,7 +58,7 @@ For a knowledge/RAG MVP, derive chunks from a refreshed source snapshot:
 
 ```sql
 EXTENSION slm REGISTER KNOWLEDGE product_facts
-    MODEL company_bot SOURCE products CHUNK_SIZE 512 OVERLAP 64;
+    MODEL company_bot SOURCES products,policies CHUNK_SIZE 512 OVERLAP 64;
 EXTENSION slm REFRESH KNOWLEDGE product_facts;
 SELECT ask('company_bot', 'Which products have low stock?',
            '{"knowledge":"product_facts", "top_k":4}'::doc);

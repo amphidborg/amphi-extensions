@@ -231,6 +231,7 @@ fn normalized(tokens: Vec<String>) -> Vec<String> {
                         | "CHECK"
                         | "REFRESH"
                         | "KNOWLEDGE"
+                        | "SOURCES"
                         | "CHUNK_SIZE"
                         | "OVERLAP"
                         | "ALTER"
@@ -682,12 +683,15 @@ fn create_knowledge(
     context: *const CommandContext,
     name: &str,
     model_name: &str,
-    source_name: &str,
+    source_names: &[String],
     chunk_size: &str,
     overlap: &str,
 ) -> amphi_sdk::Result<()> {
-    if !valid_name(name) || !valid_name(model_name) || !valid_name(source_name) {
+    if !valid_name(name) || !valid_name(model_name) || source_names.is_empty() {
         return Err(error("42602", "invalid SLM knowledge, model or source name"));
+    }
+    if source_names.iter().any(|source| !valid_name(source)) {
+        return Err(error("42602", "invalid SLM knowledge source name"));
     }
     let chunk_size = chunk_size
         .parse::<usize>()
@@ -704,22 +708,25 @@ fn create_knowledge(
         )));
     }
     let model = find_model(context, model_name)?;
-    let source = find_source(context, source_name)?;
-    if field_text(&source, "model_name").as_deref() != Some(model_name) {
+    let sources = source_names.iter().map(|source_name| find_source(context, source_name)).collect::<amphi_sdk::Result<Vec<_>>>()?;
+    if sources.iter().any(|source| field_text(source, "model_name").as_deref() != Some(model_name)) {
         return Err(error("42704", "SLM source is not attached to the requested model"));
     }
     host(context, "check_object_privilege", json!({"oid": oid(&model)?, "privilege": "usage"}))?;
+    let source_sql = if source_names.len() == 1 { format!("SOURCE {}", source_names[0]) } else { format!("SOURCES {}", source_names.join(",")) };
+    let source_oids = sources.iter().map(oid).collect::<amphi_sdk::Result<Vec<_>>>()?;
     let object = host(context, "create_object", json!({
         "kind": "knowledge", "schema": PUBLIC_SCHEMA, "name": name, "format_version": 1,
-        "restore_sql": format!("EXTENSION slm REGISTER KNOWLEDGE {name} MODEL {model_name} SOURCE {source_name} CHUNK_SIZE {chunk_size} OVERLAP {overlap}"),
+        "restore_sql": format!("EXTENSION slm REGISTER KNOWLEDGE {name} MODEL {model_name} {source_sql} CHUNK_SIZE {chunk_size} OVERLAP {overlap}"),
         "fields": [
-            {"name": "model_name", "value": model_name}, {"name": "source_name", "value": source_name},
+            {"name": "model_name", "value": model_name}, {"name": "source_name", "value": source_names[0]},
+            {"name": "source_names", "value": serde_json::to_string(source_names).map_err(|_| error("XX000", "could not encode SLM knowledge sources"))?},
             {"name": "chunk_size", "value": chunk_size as i64}, {"name": "overlap", "value": overlap as i64},
             {"name": "status", "value": "registered"}, {"name": "snapshot_uri", "value": ""},
             {"name": "source_revision", "value": 0}, {"name": "revision", "value": 0},
             {"name": "chunk_count", "value": 0}, {"name": "content_sha256", "value": ""}
         ],
-        "dependencies": [oid(&model)?, oid(&source)?]
+        "dependencies": std::iter::once(oid(&model)?).chain(source_oids).collect::<Vec<_>>()
     }))?;
     host(context, "set_object_comment", json!({"oid": oid(&object)?, "comment": "SLM knowledge index"}))?;
     host(context, "set_object_tag", json!({"oid": oid(&object)?, "key": "slm", "value": "knowledge"}))?;
@@ -752,6 +759,19 @@ fn snapshot_text(snapshot: &Value) -> amphi_sdk::Result<String> {
     Ok(text)
 }
 
+fn knowledge_source_names(knowledge: &Value) -> amphi_sdk::Result<Vec<String>> {
+    if let Some(encoded) = field_text(knowledge, "source_names") {
+        let names = serde_json::from_str::<Vec<String>>(&encoded)
+            .map_err(|value| error("XX000", format!("invalid SLM knowledge source list: {value}")))?;
+        if !names.is_empty() {
+            return Ok(names);
+        }
+    }
+    field_text(knowledge, "source_name")
+        .map(|name| vec![name])
+        .ok_or_else(|| error("XX000", "SLM knowledge source is absent"))
+}
+
 fn worker_call(socket: &str, request: amphi_slm_protocol::WorkerRequest) -> amphi_sdk::Result<Value> {
     let mut stream = UnixStream::connect(socket)
         .map_err(|value| error("08001", format!("SLM runtime is unavailable: {value}")))?;
@@ -779,17 +799,23 @@ fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::R
     let knowledge = host(context, "find_object", json!({"extension": "amphi_slm", "kind": "knowledge", "schema": PUBLIC_SCHEMA, "name": name}))?;
     if knowledge.is_null() { return Err(error("42704", format!("SLM knowledge \"{name}\" is absent"))); }
     let model_name = field_text(&knowledge, "model_name").ok_or_else(|| error("XX000", "SLM knowledge model is absent"))?;
-    let source_name = field_text(&knowledge, "source_name").ok_or_else(|| error("XX000", "SLM knowledge source is absent"))?;
+    let source_names = knowledge_source_names(&knowledge)?;
     let model = find_model(context, &model_name)?;
     host(context, "check_object_privilege", json!({"oid": oid(&model)?, "privilege": "usage"}))?;
-    let source = find_source(context, &source_name)?;
     host(context, "check_object_privilege", json!({"oid": oid(&knowledge)?, "privilege": "usage"}))?;
-    host(context, "check_object_privilege", json!({"oid": oid(&source)?, "privilege": "usage"}))?;
-    if field_text(&source, "status").as_deref() != Some("ready") { return Err(error("55000", "SLM knowledge source has no ready snapshot")); }
-    let source_uri = field_text(&source, "snapshot_uri").ok_or_else(|| error("55000", "SLM knowledge source has no snapshot"))?;
-    let source_bytes = fs::read(resolve_store_file(&source_uri)?).map_err(|value| error("58P01", format!("could not read SLM source snapshot: {value}")))?;
-    let source_snapshot: Value = serde_json::from_slice(&source_bytes).map_err(|value| error("XX000", format!("invalid SLM source snapshot: {value}")))?;
-    let text = snapshot_text(&source_snapshot)?;
+    let mut source_revisions = Vec::new();
+    let mut text = String::new();
+    for source_name in &source_names {
+        let source = find_source(context, source_name)?;
+        host(context, "check_object_privilege", json!({"oid": oid(&source)?, "privilege": "usage"}))?;
+        if field_text(&source, "status").as_deref() != Some("ready") { return Err(error("55000", format!("SLM knowledge source \"{source_name}\" has no ready snapshot"))); }
+        let source_uri = field_text(&source, "snapshot_uri").ok_or_else(|| error("55000", format!("SLM knowledge source \"{source_name}\" has no snapshot")))?;
+        let source_bytes = fs::read(resolve_store_file(&source_uri)?).map_err(|value| error("58P01", format!("could not read SLM source snapshot: {value}")))?;
+        let source_snapshot: Value = serde_json::from_slice(&source_bytes).map_err(|value| error("XX000", format!("invalid SLM source snapshot: {value}")))?;
+        text.push_str(&format!("Source {source_name}:\n"));
+        text.push_str(&snapshot_text(&source_snapshot)?);
+        source_revisions.push(json!({"source": source_name, "revision": field_i64(&source, "revision").unwrap_or(0)}));
+    }
     let chunk_size = field_i64(&knowledge, "chunk_size").and_then(|v| usize::try_from(v).ok()).ok_or_else(|| error("XX000", "SLM knowledge chunk size is absent"))?;
     let overlap = field_i64(&knowledge, "overlap").and_then(|v| usize::try_from(v).ok()).ok_or_else(|| error("XX000", "SLM knowledge overlap is absent"))?;
     let chars: Vec<char> = text.chars().collect();
@@ -824,9 +850,8 @@ fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::R
         Ok(json!({"id": index + 1, "text": text, "vector": vector, "bucket": bucket}))
     }).collect::<amphi_sdk::Result<Vec<_>>>()?;
     let revision = field_i64(&knowledge, "revision").unwrap_or(0).saturating_add(1);
-    let source_revision = field_i64(&source, "revision").unwrap_or(0);
     let (uri, path) = knowledge_snapshot_path(&model_name, name, revision)?;
-    let payload = json!({"format_version": 1, "model": model_name, "knowledge": name, "revision": revision, "source": source_name, "source_revision": source_revision, "chunk_size": chunk_size, "overlap": overlap, "index": {"algorithm": "lsh-sign", "bits": KNOWLEDGE_LSH_BITS}, "chunks": chunks});
+    let payload = json!({"format_version": 1, "model": model_name, "knowledge": name, "revision": revision, "sources": source_names, "source_revisions": source_revisions, "chunk_size": chunk_size, "overlap": overlap, "index": {"algorithm": "lsh-sign", "bits": KNOWLEDGE_LSH_BITS}, "chunks": chunks});
     let bytes = serde_json::to_vec(&payload).map_err(|value| error("XX000", format!("could not encode SLM knowledge snapshot: {value}")))?;
     if bytes.len() as u64 > SOURCE_MAX_SNAPSHOT_BYTES { return Err(error("54000", "SLM knowledge snapshot exceeds the configured size limit")); }
     let mut digest = sha2::Sha256::new(); digest.update(&bytes); let hash = format!("{:x}", digest.finalize());
@@ -836,7 +861,8 @@ fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::R
     fs::write(&temporary, &bytes).map_err(|value| error("58030", format!("could not write SLM knowledge snapshot: {value}")))?;
     fs::rename(&temporary, &path).map_err(|value| error("58030", format!("could not publish SLM knowledge snapshot: {value}")))?;
     let chunk_count = payload.get("chunks").and_then(Value::as_array).map_or(0, Vec::len) as i64;
-    let fields = updated_fields(&knowledge, &[("status", json!("ready")), ("snapshot_uri", json!(uri)), ("source_revision", json!(source_revision)), ("revision", json!(revision)), ("chunk_count", json!(chunk_count)), ("content_sha256", json!(hash))])?;
+    let source_revision_value = serde_json::to_string(&source_revisions).map_err(|value| error("XX000", format!("could not encode SLM source revisions: {value}")))?;
+    let fields = updated_fields(&knowledge, &[("status", json!("ready")), ("snapshot_uri", json!(uri)), ("source_revision", json!(source_revision_value)), ("revision", json!(revision)), ("chunk_count", json!(chunk_count)), ("content_sha256", json!(hash))])?;
     host(context, "alter_object", json!({"oid": oid(&knowledge)?, "format_version": 1, "fields": fields, "dependencies": knowledge.get("dependencies").cloned().unwrap_or_else(|| json!([]))}))?;
     Ok(())
 }
@@ -1415,7 +1441,14 @@ fn run(context: *const CommandContext, command: &str) -> amphi_sdk::Result<()> {
             if register == "REGISTER" && knowledge == "KNOWLEDGE" && model == "MODEL"
                 && source == "SOURCE" && chunk_key == "CHUNK_SIZE" && overlap_key == "OVERLAP" =>
         {
-            create_knowledge(context, name, model_name, source_name, chunk_size, overlap)
+            create_knowledge(context, name, model_name, &[source_name.to_owned()], chunk_size, overlap)
+        }
+        [register, knowledge, name, model, model_name, sources, source_list, chunk_key, chunk_size, overlap_key, overlap]
+            if register == "REGISTER" && knowledge == "KNOWLEDGE" && model == "MODEL"
+                && sources == "SOURCES" && chunk_key == "CHUNK_SIZE" && overlap_key == "OVERLAP" =>
+        {
+            let source_names = source_list.split(',').map(str::to_owned).collect::<Vec<_>>();
+            create_knowledge(context, name, model_name, &source_names, chunk_size, overlap)
         }
         [refresh, knowledge, name] if refresh == "REFRESH" && knowledge == "KNOWLEDGE" => {
             refresh_knowledge(context, name)

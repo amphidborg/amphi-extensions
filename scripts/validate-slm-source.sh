@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 sqltest_path, package_dir, amphi, ampsql, model_store, engine_command = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("sqltest", sqltest_path)
@@ -49,7 +50,18 @@ def run(cluster, sql):
     output, expired = cluster.admin(sql, timeout=90)
     if expired:
         raise SystemExit(f"timed out: {sql}")
+    if output.strip().startswith("ERROR:"):
+        raise SystemExit(f"SQL failed: {sql}; output={output.strip()}")
+    if not output.strip() and sql.lstrip().upper().startswith("SELECT ASK"):
+        raise SystemExit(f"empty SQL output: {sql}")
     return output.strip()
+
+def parse_result(cluster, sql):
+    output = run(cluster, sql)
+    try:
+        return json.loads(output)
+    except json.JSONDecodeError as error:
+        raise SystemExit(f"SQL did not return JSON: {sql}; output={output!r}") from error
 
 try:
     pathlib.Path(socket_path).unlink(missing_ok=True)
@@ -85,23 +97,34 @@ try:
             "EXTENSION slm ALTER MODEL qwen SET ACTIVE VERSION 1;",
             "CREATE TABLE products (id int4, name text, stock int4);",
             "INSERT INTO products VALUES (1, 'keyboard', 0), (2, 'mouse', 8);",
+            "CREATE TABLE policies (topic text, body text);",
+            "INSERT INTO policies VALUES ('returns', 'Products can be returned within thirty days.');",
             "EXTENSION slm REGISTER SOURCE products MODEL qwen QUERY 'SELECT id, name, stock FROM products ORDER BY id';",
             "EXTENSION slm REFRESH SOURCE products;",
-            "EXTENSION slm REGISTER KNOWLEDGE product_facts MODEL qwen SOURCE products CHUNK_SIZE 32 OVERLAP 4;",
+            "EXTENSION slm REGISTER SOURCE policies MODEL qwen QUERY 'SELECT topic, body FROM policies ORDER BY topic';",
+            "EXTENSION slm REFRESH SOURCE policies;",
+            "EXTENSION slm REGISTER KNOWLEDGE product_facts MODEL qwen SOURCES products,policies CHUNK_SIZE 64 OVERLAP 8;",
             "EXTENSION slm REFRESH KNOWLEDGE product_facts;",
         ]:
             run(cluster, sql)
-        knowledge_snapshot = json.loads((pathlib.Path(model_store) / "knowledge/qwen/product_facts/revision-1.json").read_text())
+        snapshot_path = pathlib.Path(model_store) / "knowledge/qwen/product_facts/revision-1.json"
+        for _ in range(100):
+            if snapshot_path.exists() and snapshot_path.stat().st_size > 0:
+                break
+            time.sleep(0.01)
+        knowledge_snapshot = json.loads(snapshot_path.read_text())
+        if knowledge_snapshot.get("sources") != ["products", "policies"]:
+            raise SystemExit(f"knowledge sources are invalid: {knowledge_snapshot}")
         if knowledge_snapshot.get("index") != {"algorithm": "lsh-sign", "bits": 8}:
             raise SystemExit(f"knowledge index metadata is invalid: {knowledge_snapshot}")
         if not knowledge_snapshot.get("chunks") or any("bucket" not in chunk for chunk in knowledge_snapshot["chunks"]):
             raise SystemExit(f"knowledge chunks have no persisted LSH bucket: {knowledge_snapshot}")
-        answer = json.loads(run(cluster, "SELECT ask('qwen', 'Which product has no stock? Answer with the exact product name from the source.', '{\"source\":\"products\",\"temperature\":0}'::doc);"))
+        answer = parse_result(cluster, "SELECT ask('qwen', 'Which product has no stock? Answer with the exact product name from the source.', '{\"source\":\"products\",\"temperature\":0}'::doc);")
         if "keyboard" not in answer.get("answer", "").lower():
             raise SystemExit(f"source context was not used correctly: {answer}")
         if answer.get("citations") != [{"revision": 1, "source": "products"}]:
             raise SystemExit(f"source citation is invalid: {answer}")
-        knowledge = json.loads(run(cluster, "SELECT ask('qwen', 'Which product has no stock? Answer with the exact product name from the knowledge.', '{\"knowledge\":\"product_facts\",\"top_k\":1,\"temperature\":0}'::doc);"))
+        knowledge = parse_result(cluster, "SELECT ask('qwen', 'Which product has no stock? Answer with the exact product name from the knowledge.', '{\"knowledge\":\"product_facts\",\"top_k\":1,\"temperature\":0}'::doc);")
         if "keyboard" not in knowledge.get("answer", "").lower():
             raise SystemExit(f"knowledge context was not used correctly: {knowledge}")
         if knowledge.get("citations") != [{"knowledge": "product_facts", "revision": 1}]:
