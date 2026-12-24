@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
@@ -18,6 +18,9 @@ const PUBLIC_SCHEMA: u32 = 2200;
 const CHECK_TIMEOUT: Duration = Duration::from_millis(250);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
 const MODEL_STORE_ENV: &str = "AMPHI_SLM_MODEL_STORE";
+const SOURCE_MAX_QUERY_BYTES: usize = 64 * 1024;
+const SOURCE_MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
+const ASK_MAX_CONTEXT_BYTES: usize = 256 * 1024;
 static HOST_SERVICE: AtomicUsize = AtomicUsize::new(0);
 static FUNCTION_HOST_SERVICE: AtomicUsize = AtomicUsize::new(0);
 
@@ -219,13 +222,16 @@ fn normalized(tokens: Vec<String>) -> Vec<String> {
                 || matches!(
                     value.to_ascii_uppercase().as_str(),
                     "REGISTER"
+                        | "SOURCE"
                         | "RUNTIME"
                         | "SOCKET"
                         | "CHECK"
+                        | "REFRESH"
                         | "ALTER"
                         | "DROP"
                         | "MODEL"
                         | "ARTIFACT"
+                        | "QUERY"
                         | "FORMAT"
                         | "TASK"
                         | "PUBLISH"
@@ -470,6 +476,202 @@ fn create_model(
     Ok(())
 }
 
+fn find_model(context: *const CommandContext, name: &str) -> amphi_sdk::Result<Value> {
+    let object = host(
+        context,
+        "find_object",
+        json!({"extension": "amphi_slm", "kind": "model", "schema": PUBLIC_SCHEMA, "name": name}),
+    )?;
+    if object.is_null() {
+        return Err(error("42704", format!("SLM model \"{name}\" is absent")));
+    }
+    Ok(object)
+}
+
+fn find_source(context: *const CommandContext, name: &str) -> amphi_sdk::Result<Value> {
+    let object = host(
+        context,
+        "find_object",
+        json!({"extension": "amphi_slm", "kind": "source", "schema": PUBLIC_SCHEMA, "name": name}),
+    )?;
+    if object.is_null() {
+        return Err(error("42704", format!("SLM source \"{name}\" is absent")));
+    }
+    Ok(object)
+}
+
+fn create_source(
+    context: *const CommandContext,
+    name: &str,
+    model_name: &str,
+    query: &str,
+) -> amphi_sdk::Result<()> {
+    if !valid_name(name) || !valid_name(model_name) {
+        return Err(error("42602", "invalid SLM source or model name"));
+    }
+    if query.trim().is_empty() || query.len() > SOURCE_MAX_QUERY_BYTES {
+        return Err(error(
+            "22023",
+            format!("SLM source query must be between 1 and {SOURCE_MAX_QUERY_BYTES} bytes"),
+        ));
+    }
+    let model = find_model(context, model_name)?;
+    host(
+        context,
+        "check_object_privilege",
+        json!({"oid": oid(&model)?, "privilege": "usage"}),
+    )?;
+    let object = host(
+        context,
+        "create_object",
+        json!({
+            "kind": "source", "schema": PUBLIC_SCHEMA, "name": name, "format_version": 1,
+            "restore_sql": format!("EXTENSION slm REGISTER SOURCE {name} MODEL {model_name} QUERY '{}'", query.replace('\'', "''")),
+            "fields": [
+                {"name": "model_name", "value": model_name},
+                {"name": "query", "value": query},
+                {"name": "mode", "value": "snapshot"},
+                {"name": "status", "value": "registered"},
+                {"name": "snapshot_uri", "value": ""},
+                {"name": "revision", "value": 0},
+                {"name": "row_count", "value": 0},
+                {"name": "content_sha256", "value": ""}
+            ],
+            "dependencies": [oid(&model)?]
+        }),
+    )?;
+    host(
+        context,
+        "set_object_comment",
+        json!({"oid": oid(&object)?, "comment": "SLM model data source"}),
+    )?;
+    host(
+        context,
+        "set_object_tag",
+        json!({"oid": oid(&object)?, "key": "slm", "value": "source"}),
+    )?;
+    Ok(())
+}
+
+fn snapshot_path(
+    model_name: &str,
+    source_name: &str,
+    revision: i64,
+) -> amphi_sdk::Result<(String, PathBuf)> {
+    let root = model_store_root()?;
+    let uri = format!("sources/{model_name}/{source_name}/revision-{revision}.json");
+    let path = root.join(&uri);
+    if !path.starts_with(&root) {
+        return Err(error(
+            "42501",
+            "SLM source snapshot escapes the model store",
+        ));
+    }
+    Ok((uri, path))
+}
+
+fn refresh_source(context: *const CommandContext, name: &str) -> amphi_sdk::Result<()> {
+    let source = find_source(context, name)?;
+    let model_name = field_text(&source, "model_name")
+        .ok_or_else(|| error("XX000", "SLM source model is absent"))?;
+    let model = find_model(context, &model_name)?;
+    host(
+        context,
+        "check_object_privilege",
+        json!({"oid": oid(&model)?, "privilege": "usage"}),
+    )?;
+    host(
+        context,
+        "check_object_privilege",
+        json!({"oid": oid(&source)?, "privilege": "usage"}),
+    )?;
+    let query =
+        field_text(&source, "query").ok_or_else(|| error("XX000", "SLM source query is absent"))?;
+    let result = host(
+        context,
+        "execute_read_query",
+        json!({
+            "sql": query,
+            "max_rows": 10_000,
+            "max_bytes": SOURCE_MAX_SNAPSHOT_BYTES
+        }),
+    )?;
+    let columns = result
+        .get("columns")
+        .and_then(Value::as_array)
+        .ok_or_else(|| error("XX000", "SLM source query returned no columns"))?;
+    let rows = result
+        .get("rows")
+        .and_then(Value::as_array)
+        .ok_or_else(|| error("XX000", "SLM source query returned no rows"))?;
+    let revision = field_i64(&source, "revision")
+        .unwrap_or(0)
+        .saturating_add(1);
+    let (uri, path) = snapshot_path(&model_name, name, revision)?;
+    let payload = json!({
+        "format_version": 1,
+        "model": model_name,
+        "source": name,
+        "revision": revision,
+        "query": query,
+        "columns": columns,
+        "rows": rows
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|value| {
+        error(
+            "XX000",
+            format!("could not encode SLM source snapshot: {value}"),
+        )
+    })?;
+    if bytes.len() as u64 > SOURCE_MAX_SNAPSHOT_BYTES {
+        return Err(error(
+            "54000",
+            "SLM source snapshot exceeds the configured size limit",
+        ));
+    }
+    let mut digest = sha2::Sha256::new();
+    digest.update(&bytes);
+    let hash = format!("{:x}", digest.finalize());
+    let directory = path
+        .parent()
+        .ok_or_else(|| error("XX000", "SLM source snapshot has no parent directory"))?;
+    fs::create_dir_all(directory).map_err(|value| {
+        error(
+            "58P01",
+            format!("could not create SLM source snapshot directory: {value}"),
+        )
+    })?;
+    let temporary = directory.join(format!(".revision-{revision}.tmp"));
+    fs::write(&temporary, &bytes).map_err(|value| {
+        error(
+            "58030",
+            format!("could not write SLM source snapshot: {value}"),
+        )
+    })?;
+    fs::rename(&temporary, &path).map_err(|value| {
+        error(
+            "58030",
+            format!("could not publish SLM source snapshot: {value}"),
+        )
+    })?;
+    let fields = updated_fields(
+        &source,
+        &[
+            ("status", json!("ready")),
+            ("snapshot_uri", json!(uri)),
+            ("revision", json!(revision)),
+            ("row_count", json!(rows.len() as i64)),
+            ("content_sha256", json!(hash)),
+        ],
+    )?;
+    host(
+        context,
+        "alter_object",
+        json!({"oid": oid(&source)?, "format_version": 1, "fields": fields, "dependencies": source.get("dependencies").cloned().unwrap_or_else(|| json!([]))}),
+    )?;
+    Ok(())
+}
+
 fn check_model(context: *const CommandContext, name: &str) -> amphi_sdk::Result<()> {
     let object = host(
         context,
@@ -626,6 +828,136 @@ fn set_model_version(
     Ok(())
 }
 
+fn resolve_store_file(uri: &str) -> amphi_sdk::Result<PathBuf> {
+    if uri.is_empty()
+        || uri.len() > 1024
+        || Path::new(uri)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(error(
+            "22023",
+            "SLM source snapshot must be a relative path without . or .. components",
+        ));
+    }
+    let root = model_store_root()?;
+    let path = std::fs::canonicalize(root.join(uri)).map_err(|value| {
+        error(
+            "58P01",
+            format!("SLM source snapshot is unavailable: {value}"),
+        )
+    })?;
+    if !path.starts_with(&root) {
+        return Err(error(
+            "42501",
+            "SLM source snapshot escapes the configured model store",
+        ));
+    }
+    if !std::fs::metadata(&path)
+        .map_err(|value| {
+            error(
+                "58P01",
+                format!("SLM source snapshot cannot be read: {value}"),
+            )
+        })?
+        .is_file()
+    {
+        return Err(error("22023", "SLM source snapshot must be a regular file"));
+    }
+    Ok(path)
+}
+
+fn source_context(model: &str, source_name: &str) -> amphi_sdk::Result<(String, Value)> {
+    let source = function_host(
+        "find_extension_object",
+        json!({"extension": "amphi_slm", "kind": "source", "schema": PUBLIC_SCHEMA, "name": source_name}),
+    )?;
+    if source.is_null() {
+        return Err(error(
+            "42704",
+            format!("SLM source \"{source_name}\" is absent"),
+        ));
+    }
+    if field_text(&source, "model_name").as_deref() != Some(model) {
+        return Err(error(
+            "42704",
+            format!("SLM source \"{source_name}\" is not attached to model \"{model}\""),
+        ));
+    }
+    function_host(
+        "check_object_privilege",
+        json!({"oid": oid(&source)?, "privilege": "usage"}),
+    )?;
+    if field_text(&source, "status").as_deref() != Some("ready") {
+        return Err(error("55000", "SLM source has no ready snapshot"));
+    }
+    let uri = field_text(&source, "snapshot_uri")
+        .ok_or_else(|| error("55000", "SLM source has no snapshot"))?;
+    let path = resolve_store_file(&uri)?;
+    let bytes = std::fs::read(&path).map_err(|value| {
+        error(
+            "58P01",
+            format!("could not read SLM source snapshot: {value}"),
+        )
+    })?;
+    let mut digest = sha2::Sha256::new();
+    digest.update(&bytes);
+    let actual_hash = format!("{:x}", digest.finalize());
+    if field_text(&source, "content_sha256").as_deref() != Some(actual_hash.as_str()) {
+        return Err(error(
+            "XX000",
+            "SLM source snapshot hash does not match its catalog entry",
+        ));
+    }
+    let snapshot: Value = serde_json::from_slice(&bytes)
+        .map_err(|value| error("XX000", format!("invalid SLM source snapshot: {value}")))?;
+    let columns = snapshot
+        .get("columns")
+        .and_then(Value::as_array)
+        .ok_or_else(|| error("XX000", "SLM source snapshot has no columns"))?;
+    let rows = snapshot
+        .get("rows")
+        .and_then(Value::as_array)
+        .ok_or_else(|| error("XX000", "SLM source snapshot has no rows"))?;
+    let mut encoded = format!(
+        "Source columns: {}\n",
+        columns
+            .iter()
+            .map(|value| value.as_str().unwrap_or("column"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let values = row
+            .as_array()
+            .ok_or_else(|| error("XX000", "SLM source snapshot has an invalid row"))?;
+        let fields = columns
+            .iter()
+            .zip(values.iter())
+            .map(|(column, value)| {
+                let column = column.as_str().unwrap_or("column");
+                let value = value.as_str().unwrap_or("NULL");
+                format!("{column}={value}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        encoded.push_str(&format!("Row {}: {fields}\n", index + 1));
+    }
+    if encoded.len() > ASK_MAX_CONTEXT_BYTES {
+        return Err(error(
+            "54000",
+            "SLM source snapshot is too large for one ask; narrow the source query",
+        ));
+    }
+    let revision = field_i64(&source, "revision").unwrap_or(0);
+    Ok((
+        format!(
+            "The following is an Amphi source snapshot named {source_name}, revision {revision}. Use only this data when it is relevant.\n{encoded}\n\nUser question:\n"
+        ),
+        json!({"source": source_name, "revision": revision}),
+    ))
+}
+
 fn ask_impl(model: Text, question: Text, options: Doc) -> amphi_sdk::Result<Doc> {
     if model.trim().is_empty() || model.len() > 63 {
         return Err(error("22023", "SLM model name is empty or too long"));
@@ -668,6 +1000,14 @@ fn ask_impl(model: Text, question: Text, options: Doc) -> amphi_sdk::Result<Doc>
     }
     let socket = field_text(&runtime, "socket")
         .ok_or_else(|| error("XX000", "SLM runtime socket is unavailable"))?;
+    let (prompt, citation) = options
+        .get("source")
+        .and_then(Value::as_str)
+        .map(|source| {
+            source_context(&model, source).map(|(prefix, citation)| (prefix + &question, citation))
+        })
+        .transpose()?
+        .unwrap_or_else(|| (question.clone(), Value::Null));
     let request_id = format!("slm-ask-{model_oid}-{version}");
     let request = amphi_slm_protocol::WorkerRequest {
         protocol: PROTOCOL_VERSION,
@@ -679,7 +1019,7 @@ fn ask_impl(model: Text, question: Text, options: Doc) -> amphi_sdk::Result<Doc>
             artifact_uri,
             sha256,
         }),
-        payload: json!({"prompt": question, "options": options}),
+        payload: json!({"prompt": prompt, "options": options}),
     };
     let mut stream = UnixStream::connect(&socket)
         .map_err(|value| error("08001", format!("SLM runtime is unavailable: {value}")))?;
@@ -713,7 +1053,7 @@ fn ask_impl(model: Text, question: Text, options: Doc) -> amphi_sdk::Result<Doc>
         "answer": answer,
         "model": model,
         "version": version,
-        "citations": [],
+        "citations": if citation.is_null() { json!([]) } else { json!([citation]) },
         "usage": {
             "input_tokens": result.get("input_tokens").cloned().unwrap_or(json!(0)),
             "output_tokens": result.get("output_tokens").cloned().unwrap_or(json!(0))
@@ -785,6 +1125,17 @@ fn run(context: *const CommandContext, command: &str) -> amphi_sdk::Result<()> {
             set_model_version(context, name, version, true)
         }
         [drop, model, name] if drop == "DROP" && model == "MODEL" => drop_model(context, name),
+        [register, source, name, model, model_name, query, query_text]
+            if register == "REGISTER"
+                && source == "SOURCE"
+                && model == "MODEL"
+                && query == "QUERY" =>
+        {
+            create_source(context, name, model_name, query_text)
+        }
+        [refresh, source, name] if refresh == "REFRESH" && source == "SOURCE" => {
+            refresh_source(context, name)
+        }
         _ => Err(error("42601", "expected RUNTIME or MODEL command")),
     }
 }

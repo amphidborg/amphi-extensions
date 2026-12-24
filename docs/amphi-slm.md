@@ -100,6 +100,40 @@ file inside `AMPHI_SLM_MODEL_STORE` before invoking the engine. The actual
 engine executable and GGUF model are intentionally host provisioning
 responsibilities; this repository does not download either one.
 
+## Model sources and snapshots
+
+The first data-source vertical keeps source data outside the Amphi catalog and
+associates a versioned snapshot with an SLM model. Register a source with a
+single read-only `SELECT` and refresh it explicitly:
+
+```sql
+EXTENSION slm REGISTER SOURCE products
+    MODEL company_bot
+    QUERY 'SELECT id, name, price, stock FROM catalog.products WHERE active = true';
+
+EXTENSION slm REFRESH SOURCE products;
+```
+
+`REFRESH SOURCE` executes the query as the authenticated SQL user through the
+generic extension host, enforces bounded rows and bytes, and writes an atomic
+JSON snapshot below `AMPHI_SLM_MODEL_STORE`. The catalog records the snapshot
+revision, row count and content hash. The worker does not connect to Amphi or
+execute the source query.
+
+Use the snapshot in `ask` by naming the source in the options document:
+
+```sql
+SELECT ask(
+    'company_bot',
+    'Which products have low stock?',
+    '{"source":"products"}'::doc
+);
+```
+
+The source is not refreshed automatically. A later refresh creates the next
+revision; it does not retrain or change the model weights. `SOURCE LIVE` and
+document retrieval/RAG are later extensions of this contract.
+
 For a direct worker-to-engine smoke test that does not alter the Amphi SQLTest
 database, assemble the package and run:
 

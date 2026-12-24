@@ -27,10 +27,29 @@ The example service uses `/var/lib/amphi/models` as `AMPHI_SLM_MODEL_STORE` and
 provisioned separately; they are not copied by `CREATE EXTENSION`.
 
 For the real GGUF adapter, set `AMPHI_SLM_WORKER_BACKEND=llama-cli` and
-`AMPHI_SLM_ENGINE_COMMAND` to the installed `llama-cli` executable. The default
-The real `llama-cli` backend is the default. The `fixture` backend is reserved
+`AMPHI_SLM_ENGINE_COMMAND` to the installed `llama-cli` executable. The real
+`llama-cli` backend is the default. The `fixture` backend is reserved
 for deterministic tests and must be selected explicitly. The package builder
 does not download `llama-cli` or any model.
+
+The first data-source vertical supports explicit, versioned model snapshots:
+
+```sql
+EXTENSION slm REGISTER SOURCE products
+    MODEL company_bot
+    QUERY 'SELECT id, name, price, stock FROM catalog.products WHERE active = true';
+EXTENSION slm REFRESH SOURCE products;
+
+SELECT ask(
+    'company_bot',
+    'Which products have low stock?',
+    '{"source":"products"}'::doc
+);
+```
+
+The source query must be one read-only `SELECT`. Refresh runs it with the
+authenticated SQL identity, stores a bounded snapshot under
+`AMPHI_SLM_MODEL_STORE`, and does not contact the worker for SQL execution.
 
 Use `scripts/validate-slm-engine.sh` for a direct real-engine smoke test. It
 does not modify the SQLTest suite database.

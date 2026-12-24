@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+core_root=${AMPHI_CORE_ROOT:?set AMPHI_CORE_ROOT to the Amphi core checkout}
+package_dir=${1:-"$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/build/amphi-slm-package"}
+amphi=${2:-"$core_root/build/target/release/amphi"}
+ampsql=${3:-"$core_root/build/target/release/ampsql"}
+model_store=${AMPHI_SLM_MODEL_STORE:?set AMPHI_SLM_MODEL_STORE to the model directory}
+engine_command=${AMPHI_SLM_ENGINE_COMMAND:?set AMPHI_SLM_ENGINE_COMMAND to llama-cli}
+
+python3 -I - "$core_root/scripts/sqltest.py" "$package_dir" "$amphi" "$ampsql" "$model_store" "$engine_command" <<'PY'
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sqltest_path, package_dir, amphi, ampsql, model_store, engine_command = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("sqltest", sqltest_path)
+sqltest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sqltest)
+root = pathlib.Path(sqltest_path).parents[1]
+workdir = pathlib.Path(tempfile.mkdtemp(prefix="slm-source-e2e-", dir=root / "build"))
+socket_path = "/tmp/amphi-slm-source-e2e.sock"
+worker = None
+
+def run(cluster, sql):
+    output, expired = cluster.admin(sql, timeout=90)
+    if expired:
+        raise SystemExit(f"timed out: {sql}")
+    return output.strip()
+
+try:
+    pathlib.Path(socket_path).unlink(missing_ok=True)
+    worker_env = dict(os.environ)
+    worker_env["AMPHI_SLM_WORKER_BACKEND"] = "llama-cli"
+    worker_env["AMPHI_SLM_ENGINE_COMMAND"] = engine_command
+    worker_env["AMPHI_SLM_MODEL_STORE"] = model_store
+    worker = subprocess.Popen(
+        [str(pathlib.Path(package_dir) / "bin" / "amphi-slm-worker"), socket_path],
+        env=worker_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    cluster_env = dict(os.environ)
+    cluster_env["AMPHI_SLM_MODEL_STORE"] = model_store
+    cluster = sqltest.Cluster(
+        pathlib.Path(amphi),
+        pathlib.Path(ampsql),
+        workdir,
+        extension_path=pathlib.Path(package_dir) / "extensions",
+        extension_native_load=True,
+    )
+    cluster.env.update(cluster_env)
+    try:
+        for sql in [
+            "CREATE EXTENSION amphi_slm;",
+            "EXTENSION slm REGISTER RUNTIME local SOCKET '/tmp/amphi-slm-source-e2e.sock';",
+            "EXTENSION slm CHECK RUNTIME local;",
+            "EXTENSION slm REGISTER MODEL qwen RUNTIME local ARTIFACT 'model.gguf' FORMAT GGUF TASK GENERATION;",
+            "EXTENSION slm CHECK MODEL qwen;",
+            "EXTENSION slm PUBLISH MODEL qwen VERSION 1;",
+            "EXTENSION slm ALTER MODEL qwen SET ACTIVE VERSION 1;",
+            "CREATE TABLE products (id int4, name text, stock int4);",
+            "INSERT INTO products VALUES (1, 'keyboard', 0), (2, 'mouse', 8);",
+            "EXTENSION slm REGISTER SOURCE products MODEL qwen QUERY 'SELECT id, name, stock FROM products ORDER BY id';",
+            "EXTENSION slm REFRESH SOURCE products;",
+        ]:
+            run(cluster, sql)
+        answer = json.loads(run(cluster, "SELECT ask('qwen', 'Which product has no stock? Answer with the exact product name from the source.', '{\"source\":\"products\",\"temperature\":0}'::doc);"))
+        if "keyboard" not in answer.get("answer", "").lower():
+            raise SystemExit(f"source context was not used correctly: {answer}")
+        if answer.get("citations") != [{"revision": 1, "source": "products"}]:
+            raise SystemExit(f"source citation is invalid: {answer}")
+        print(json.dumps({"ok": True, "answer": answer["answer"], "citations": answer["citations"]}))
+    finally:
+        cluster.stop()
+finally:
+    if worker is not None:
+        worker.terminate()
+        try:
+            worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait()
+    pathlib.Path(socket_path).unlink(missing_ok=True)
+    shutil.rmtree(workdir, ignore_errors=True)
+PY
