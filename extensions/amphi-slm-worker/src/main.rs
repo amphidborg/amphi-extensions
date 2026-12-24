@@ -33,7 +33,7 @@ struct WorkerConfig {
 
 impl WorkerConfig {
     fn from_env() -> Result<Self, String> {
-        let backend = env::var("AMPHI_SLM_WORKER_BACKEND").unwrap_or_else(|_| "fixture".into());
+        let backend = env::var("AMPHI_SLM_WORKER_BACKEND").unwrap_or_else(|_| "llama-cli".into());
         match backend.as_str() {
             "fixture" => Ok(Self {
                 backend: Backend::Fixture,

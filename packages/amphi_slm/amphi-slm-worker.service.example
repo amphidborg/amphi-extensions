@@ -8,6 +8,8 @@ User=amphi
 Group=amphi
 RuntimeDirectory=amphi-slm
 Environment=AMPHI_SLM_MODEL_STORE=/var/lib/amphi/models
+Environment=AMPHI_SLM_WORKER_BACKEND=llama-cli
+Environment=AMPHI_SLM_ENGINE_COMMAND=/usr/local/bin/llama-cli
 ExecStart=/usr/libexec/amphi/amphi-slm-worker /run/amphi-slm/worker.sock
 Restart=on-failure
 RestartSec=2s

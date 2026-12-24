@@ -18,6 +18,7 @@ fn worker_answers_versioned_health_over_unix_socket() {
     let worker = env!("CARGO_BIN_EXE_amphi-slm-worker");
     let mut child = Command::new(worker)
         .arg(&socket)
+        .env("AMPHI_SLM_WORKER_BACKEND", "fixture")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

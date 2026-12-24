@@ -78,9 +78,9 @@ only implements the local Unix socket transport.
 
 ## Real GGUF backend
 
-The worker defaults to the deterministic `fixture` backend for tests. A host
-that has `llama-cli` installed can select the real adapter without changing the
-database extension:
+The worker defaults to the real `llama-cli` backend. A host that has
+`llama-cli` installed can run the adapter without changing the database
+extension:
 
 ```bash
 export AMPHI_SLM_WORKER_BACKEND=llama-cli
@@ -88,6 +88,9 @@ export AMPHI_SLM_ENGINE_COMMAND=/usr/local/bin/llama-cli
 export AMPHI_SLM_MODEL_STORE=/var/lib/amphi/models
 amphi-slm-worker /run/amphi-slm/worker.sock
 ```
+
+The deterministic fixture backend is test-only and must be selected explicitly
+with `AMPHI_SLM_WORKER_BACKEND=fixture`.
 
 The adapter invokes the configured command with `-m`, `-p`, `-n`, `--temp`, and
 `--no-display-prompt`. `max_tokens` and `temperature` are read from the
