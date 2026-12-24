@@ -95,3 +95,16 @@ The adapter invokes the configured command with `-m`, `-p`, `-n`, `--temp`, and
 artifact is a regular file inside `AMPHI_SLM_MODEL_STORE` before invoking the
 engine. The actual engine executable and GGUF model are intentionally host
 provisioning responsibilities; this repository does not download either one.
+
+For a direct worker-to-engine smoke test that does not alter the Amphi SQLTest
+database, assemble the package and run:
+
+```bash
+AMPHI_SLM_MODEL_STORE=/var/lib/amphi/models \
+AMPHI_SLM_ENGINE_COMMAND=/usr/local/bin/llama-cli \
+scripts/validate-slm-engine.sh build/amphi-slm-package
+```
+
+The script requires `model.gguf` and its manifest in the model store, performs
+`load` and `generate` over the versioned Unix protocol, and fails if the engine
+returns no text.

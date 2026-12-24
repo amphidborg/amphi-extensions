@@ -154,6 +154,9 @@ fn generate_with_llama_cli(
         .arg("--temp")
         .arg(temperature.to_string())
         .arg("--no-display-prompt")
+        .arg("--simple-io")
+        .arg("--single-turn")
+        .arg("--no-show-timings")
         .output()
         .map_err(|error| format!("could not start llama-cli: {error}"))?;
     if !output.status.success() {
@@ -163,15 +166,27 @@ fn generate_with_llama_cli(
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let text = String::from_utf8(output.stdout)
+    let raw_text = String::from_utf8(output.stdout)
         .map_err(|_| "llama-cli returned invalid UTF-8".to_owned())?
-        .trim()
         .to_owned();
+    let text = clean_engine_output(&raw_text, prompt);
     Ok(json!({
         "text": text,
         "input_tokens": prompt.split_whitespace().count(),
         "output_tokens": text.split_whitespace().count()
     }))
+}
+
+fn clean_engine_output(raw: &str, prompt: &str) -> String {
+    let generated = raw
+        .rfind(prompt)
+        .map(|position| &raw[position + prompt.len()..])
+        .unwrap_or(raw);
+    generated
+        .split_once("\nExiting...")
+        .map_or(generated, |(text, _)| text)
+        .trim()
+        .to_owned()
 }
 
 fn handle(
@@ -349,4 +364,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_engine_output;
+
+    #[test]
+    fn clean_engine_output_removes_cli_banner_and_exit_marker() {
+        let output = "banner\n> hello prompt\nreal answer\n\nExiting...\n";
+        assert_eq!(clean_engine_output(output, "hello prompt"), "real answer");
+    }
+
+    #[test]
+    fn clean_engine_output_accepts_plain_engine_text() {
+        assert_eq!(
+            clean_engine_output(" plain answer \n", "missing"),
+            "plain answer"
+        );
+    }
 }

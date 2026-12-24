@@ -103,7 +103,7 @@ fn llama_cli_adapter_invokes_configured_engine_command() {
         response.result.expect("engine result")["text"]
             .as_str()
             .expect("engine text")
-            .contains("hello adapter")
+            .contains("--no-display-prompt")
     );
     let _ = child.kill();
     let _ = child.wait();

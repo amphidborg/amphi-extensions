@@ -30,3 +30,6 @@ For the real GGUF adapter, set `AMPHI_SLM_WORKER_BACKEND=llama-cli` and
 `AMPHI_SLM_ENGINE_COMMAND` to the installed `llama-cli` executable. The default
 `fixture` backend is reserved for deterministic tests. The package builder does
 not download `llama-cli` or any model.
+
+Use `scripts/validate-slm-engine.sh` for a direct real-engine smoke test. It
+does not modify the SQLTest suite database.

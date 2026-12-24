@@ -16,6 +16,7 @@ use sha2::Digest;
 
 const PUBLIC_SCHEMA: u32 = 2200;
 const CHECK_TIMEOUT: Duration = Duration::from_millis(250);
+const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
 const MODEL_STORE_ENV: &str = "AMPHI_SLM_MODEL_STORE";
 static HOST_SERVICE: AtomicUsize = AtomicUsize::new(0);
 static FUNCTION_HOST_SERVICE: AtomicUsize = AtomicUsize::new(0);
@@ -683,10 +684,10 @@ fn ask_impl(model: Text, question: Text, options: Doc) -> amphi_sdk::Result<Doc>
     let mut stream = UnixStream::connect(&socket)
         .map_err(|value| error("08001", format!("SLM runtime is unavailable: {value}")))?;
     stream
-        .set_read_timeout(Some(CHECK_TIMEOUT))
+        .set_read_timeout(Some(GENERATE_TIMEOUT))
         .map_err(|value| error("08001", format!("configure SLM request timeout: {value}")))?;
     stream
-        .set_write_timeout(Some(CHECK_TIMEOUT))
+        .set_write_timeout(Some(GENERATE_TIMEOUT))
         .map_err(|value| error("08001", format!("configure SLM request timeout: {value}")))?;
     let response = send_request(&mut stream, &request)
         .map_err(|value| error("08001", format!("SLM request failed: {value}")))?;
