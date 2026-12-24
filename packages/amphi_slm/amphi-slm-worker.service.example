@@ -1,0 +1,16 @@
+[Unit]
+Description=Amphi SLM worker
+After=network.target
+
+[Service]
+Type=simple
+User=amphi
+Group=amphi
+RuntimeDirectory=amphi-slm
+Environment=AMPHI_SLM_MODEL_STORE=/var/lib/amphi/models
+ExecStart=/usr/libexec/amphi/amphi-slm-worker /run/amphi-slm/worker.sock
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
