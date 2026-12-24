@@ -53,3 +53,16 @@ authenticated SQL identity, stores a bounded snapshot under
 
 Use `scripts/validate-slm-engine.sh` for a direct real-engine smoke test. It
 does not modify the SQLTest suite database.
+
+For a knowledge/RAG MVP, derive chunks from a refreshed source snapshot:
+
+```sql
+EXTENSION slm REGISTER KNOWLEDGE product_facts
+    MODEL company_bot SOURCE products CHUNK_SIZE 512 OVERLAP 64;
+EXTENSION slm REFRESH KNOWLEDGE product_facts;
+SELECT ask('company_bot', 'Which products have low stock?',
+           '{"knowledge":"product_facts"}'::doc);
+```
+
+Knowledge refresh is explicit and versioned. It creates bounded text chunks
+outside the Amphi catalog; the current MVP does not build an embedding index.

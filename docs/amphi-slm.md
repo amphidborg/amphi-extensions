@@ -134,6 +134,32 @@ The source is not refreshed automatically. A later refresh creates the next
 revision; it does not retrain or change the model weights. `SOURCE LIVE` and
 document retrieval/RAG are later extensions of this contract.
 
+## Knowledge snapshots (RAG MVP)
+
+A knowledge object turns a refreshed source snapshot into bounded text chunks.
+The source remains the user's SQL projection; the extension owns chunking and
+the external snapshot, while the worker only receives the resulting prompt.
+
+```sql
+EXTENSION slm REGISTER KNOWLEDGE product_facts
+    MODEL company_bot SOURCE products CHUNK_SIZE 512 OVERLAP 64;
+EXTENSION slm REFRESH KNOWLEDGE product_facts;
+
+SELECT ask(
+    'company_bot',
+    'Which products have low stock?',
+    '{"knowledge":"product_facts"}'::doc
+);
+```
+
+`REFRESH KNOWLEDGE` reads the current ready source snapshot, creates a new
+version under `AMPHI_SLM_MODEL_STORE/knowledge/<model>/<knowledge>/`, and
+records the source revision, chunk count and content hash. It does not refresh
+the source automatically. `CHUNK_SIZE` and `OVERLAP` are character limits for
+this MVP; retrieval is bounded context assembly, not an embedding/vector index
+yet. `ask` returns a citation such as
+`{"knowledge":"product_facts","revision":1}`.
+
 For a direct worker-to-engine smoke test that does not alter the Amphi SQLTest
 database, assemble the package and run:
 
