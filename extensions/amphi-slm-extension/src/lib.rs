@@ -1081,7 +1081,20 @@ fn source_context(model: &str, source_name: &str) -> amphi_sdk::Result<(String, 
     ))
 }
 
-fn knowledge_context(model: &str, knowledge_name: &str) -> amphi_sdk::Result<(String, Value)> {
+fn knowledge_terms(value: &str) -> Vec<String> {
+    value
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|term| term.len() > 1)
+        .map(|term| term.to_ascii_lowercase())
+        .collect()
+}
+
+fn knowledge_context(
+    model: &str,
+    knowledge_name: &str,
+    question: &str,
+    options: &Value,
+) -> amphi_sdk::Result<(String, Value)> {
     let knowledge = function_host("find_extension_object", json!({"extension": "amphi_slm", "kind": "knowledge", "schema": PUBLIC_SCHEMA, "name": knowledge_name}))?;
     if knowledge.is_null() { return Err(error("42704", format!("SLM knowledge \"{knowledge_name}\" is absent"))); }
     if field_text(&knowledge, "model_name").as_deref() != Some(model) { return Err(error("42704", format!("SLM knowledge \"{knowledge_name}\" is not attached to model \"{model}\""))); }
@@ -1093,8 +1106,23 @@ fn knowledge_context(model: &str, knowledge_name: &str) -> amphi_sdk::Result<(St
     if field_text(&knowledge, "content_sha256").as_deref() != Some(actual_hash.as_str()) { return Err(error("XX000", "SLM knowledge snapshot hash does not match its catalog entry")); }
     let snapshot: Value = serde_json::from_slice(&bytes).map_err(|value| error("XX000", format!("invalid SLM knowledge snapshot: {value}")))?;
     let chunks = snapshot.get("chunks").and_then(Value::as_array).ok_or_else(|| error("XX000", "SLM knowledge snapshot has no chunks"))?;
-    let mut encoded = format!("Knowledge chunks from {knowledge_name}, revision {}:\n", field_i64(&knowledge, "revision").unwrap_or(0));
-    for chunk in chunks { encoded.push_str(chunk.get("text").and_then(Value::as_str).unwrap_or("")); encoded.push_str("\n---\n"); }
+    let top_k = options.get("top_k").map_or(Ok(4_usize), |value| {
+        let top_k = value.as_u64().and_then(|value| usize::try_from(value).ok()).ok_or_else(|| error("22023", "SLM knowledge top_k must be an integer"))?;
+        if !(1..=16).contains(&top_k) { return Err(error("22023", "SLM knowledge top_k must be between 1 and 16")); }
+        Ok(top_k)
+    })?;
+    let query_terms = knowledge_terms(question);
+    let mut ranked = chunks.iter().enumerate().map(|(index, chunk)| {
+        let text = chunk.get("text").and_then(Value::as_str).unwrap_or("");
+        let chunk_terms = knowledge_terms(text);
+        let score = query_terms.iter().filter(|term| chunk_terms.iter().any(|candidate| candidate == *term)).count();
+        (score, index, text)
+    }).collect::<Vec<_>>();
+    ranked.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    let mut selected = ranked.into_iter().filter(|(score, _, _)| *score > 0).take(top_k).collect::<Vec<_>>();
+    if selected.is_empty() { selected = chunks.iter().enumerate().take(top_k).map(|(index, chunk)| (0, index, chunk.get("text").and_then(Value::as_str).unwrap_or(""))).collect(); }
+    let mut encoded = format!("Knowledge chunks from {knowledge_name}, revision {} (selected {} of {}):\n", field_i64(&knowledge, "revision").unwrap_or(0), selected.len(), chunks.len());
+    for (_, index, text) in selected { encoded.push_str(&format!("Chunk {}:\n{text}\n---\n", index + 1)); }
     if encoded.len() > ASK_MAX_CONTEXT_BYTES { return Err(error("54000", "SLM knowledge snapshot is too large for one ask; reduce the source or chunk set")); }
     Ok((format!("Use only the following retrieved knowledge when relevant.\n{encoded}\nUser question:\n"), json!({"knowledge": knowledge_name, "revision": field_i64(&knowledge, "revision").unwrap_or(0)})))
 }
@@ -1142,7 +1170,7 @@ fn ask_impl(model: Text, question: Text, options: Doc) -> amphi_sdk::Result<Doc>
     let socket = field_text(&runtime, "socket")
         .ok_or_else(|| error("XX000", "SLM runtime socket is unavailable"))?;
     let (prompt, citation) = match (options.get("knowledge").and_then(Value::as_str), options.get("source").and_then(Value::as_str)) {
-        (Some(knowledge), _) => { let (prefix, citation) = knowledge_context(&model, knowledge)?; (prefix + &question, citation) }
+        (Some(knowledge), _) => { let (prefix, citation) = knowledge_context(&model, knowledge, &question, &options)?; (prefix + &question, citation) }
         (None, Some(source)) => { let (prefix, citation) = source_context(&model, source)?; (prefix + &question, citation) }
         (None, None) => (question.clone(), Value::Null),
     };

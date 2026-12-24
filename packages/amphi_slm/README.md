@@ -61,8 +61,10 @@ EXTENSION slm REGISTER KNOWLEDGE product_facts
     MODEL company_bot SOURCE products CHUNK_SIZE 512 OVERLAP 64;
 EXTENSION slm REFRESH KNOWLEDGE product_facts;
 SELECT ask('company_bot', 'Which products have low stock?',
-           '{"knowledge":"product_facts"}'::doc);
+           '{"knowledge":"product_facts", "top_k":4}'::doc);
 ```
 
 Knowledge refresh is explicit and versioned. It creates bounded text chunks
-outside the Amphi catalog; the current MVP does not build an embedding index.
+outside the Amphi catalog. Ask selects up to `top_k` chunks using deterministic
+lexical overlap (default 4, maximum 16); the current MVP does not build an
+embedding index.

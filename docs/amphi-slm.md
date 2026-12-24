@@ -148,7 +148,7 @@ EXTENSION slm REFRESH KNOWLEDGE product_facts;
 SELECT ask(
     'company_bot',
     'Which products have low stock?',
-    '{"knowledge":"product_facts"}'::doc
+    '{"knowledge":"product_facts", "top_k":4}'::doc
 );
 ```
 
@@ -157,7 +157,9 @@ version under `AMPHI_SLM_MODEL_STORE/knowledge/<model>/<knowledge>/`, and
 records the source revision, chunk count and content hash. It does not refresh
 the source automatically. `CHUNK_SIZE` and `OVERLAP` are character limits for
 this MVP; retrieval is bounded context assembly, not an embedding/vector index
-yet. `ask` returns a citation such as
+yet. At ask time, the extension ranks chunks by lexical term overlap with the
+question and sends up to `top_k` chunks (default 4, maximum 16); if no term
+matches, it deterministically falls back to the first chunks. `ask` returns a citation such as
 `{"knowledge":"product_facts","revision":1}`.
 
 For a direct worker-to-engine smoke test that does not alter the Amphi SQLTest
