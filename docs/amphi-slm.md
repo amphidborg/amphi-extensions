@@ -75,3 +75,23 @@ SELECT ask(
 The result is a document containing `answer`, `model`, `version`, `citations`,
 `usage`, and `warnings`. A future worker transport may be remote, but the MVP
 only implements the local Unix socket transport.
+
+## Real GGUF backend
+
+The worker defaults to the deterministic `fixture` backend for tests. A host
+that has `llama-cli` installed can select the real adapter without changing the
+database extension:
+
+```bash
+export AMPHI_SLM_WORKER_BACKEND=llama-cli
+export AMPHI_SLM_ENGINE_COMMAND=/usr/local/bin/llama-cli
+export AMPHI_SLM_MODEL_STORE=/var/lib/amphi/models
+amphi-slm-worker /run/amphi-slm/worker.sock
+```
+
+The adapter invokes the configured command with `-m`, `-p`, `-n`, `--temp`, and
+`--no-display-prompt`. `max_tokens` and `temperature` are read from the
+`options` document, with bounded/default values. The worker validates that the
+artifact is a regular file inside `AMPHI_SLM_MODEL_STORE` before invoking the
+engine. The actual engine executable and GGUF model are intentionally host
+provisioning responsibilities; this repository does not download either one.

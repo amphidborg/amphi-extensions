@@ -25,3 +25,8 @@ be running before `EXTENSION slm CHECK RUNTIME ...` or `CHECK MODEL` is used.
 The example service uses `/var/lib/amphi/models` as `AMPHI_SLM_MODEL_STORE` and
 `/run/amphi-slm/worker.sock` as its local socket. Model files and manifests are
 provisioned separately; they are not copied by `CREATE EXTENSION`.
+
+For the real GGUF adapter, set `AMPHI_SLM_WORKER_BACKEND=llama-cli` and
+`AMPHI_SLM_ENGINE_COMMAND` to the installed `llama-cli` executable. The default
+`fixture` backend is reserved for deterministic tests. The package builder does
+not download `llama-cli` or any model.

@@ -6,6 +6,8 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -16,6 +18,56 @@ use amphi_slm_protocol::{
 use serde_json::json;
 
 const CAPABILITIES: [&str; 4] = ["health", "load", "unload", "generate"];
+
+#[derive(Clone, Debug)]
+enum Backend {
+    Fixture,
+    LlamaCli { command: String },
+}
+
+#[derive(Clone, Debug)]
+struct WorkerConfig {
+    backend: Backend,
+    model_store: Option<PathBuf>,
+}
+
+impl WorkerConfig {
+    fn from_env() -> Result<Self, String> {
+        let backend = env::var("AMPHI_SLM_WORKER_BACKEND").unwrap_or_else(|_| "fixture".into());
+        match backend.as_str() {
+            "fixture" => Ok(Self {
+                backend: Backend::Fixture,
+                model_store: None,
+            }),
+            "llama-cli" => {
+                let command =
+                    env::var("AMPHI_SLM_ENGINE_COMMAND").unwrap_or_else(|_| "llama-cli".into());
+                let store = env::var("AMPHI_SLM_MODEL_STORE").map_err(|_| {
+                    "AMPHI_SLM_MODEL_STORE is required for the llama-cli backend".to_owned()
+                })?;
+                let store = PathBuf::from(store);
+                if !store.is_absolute() {
+                    return Err("AMPHI_SLM_MODEL_STORE must be an absolute path".into());
+                }
+                if !store.is_dir() {
+                    return Err("AMPHI_SLM_MODEL_STORE must be an existing directory".into());
+                }
+                Ok(Self {
+                    backend: Backend::LlamaCli { command },
+                    model_store: Some(store),
+                })
+            }
+            _ => Err(format!("unsupported AMPHI_SLM_WORKER_BACKEND: {backend}")),
+        }
+    }
+
+    fn backend_name(&self) -> &'static str {
+        match self.backend {
+            Backend::Fixture => "fixture",
+            Backend::LlamaCli { .. } => "llama-cli",
+        }
+    }
+}
 
 fn response(request: &WorkerRequest, result: Option<serde_json::Value>) -> WorkerResponse {
     WorkerResponse {
@@ -45,7 +97,88 @@ fn model_key(model: Option<&ModelReference>) -> Option<String> {
     model.map(|model| format!("{}:{}", model.oid, model.version))
 }
 
-fn handle(request: WorkerRequest, loaded: &Mutex<BTreeSet<String>>) -> WorkerResponse {
+fn artifact_path(config: &WorkerConfig, model: &ModelReference) -> Result<PathBuf, String> {
+    let root = config
+        .model_store
+        .as_ref()
+        .ok_or_else(|| "model store is unavailable for this backend".to_owned())?;
+    let uri = Path::new(&model.artifact_uri);
+    if model.artifact_uri.is_empty()
+        || model.artifact_uri.len() > 1024
+        || uri
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("model artifact must be a relative path without . or .. components".into());
+    }
+    let artifact = fs::canonicalize(root.join(uri))
+        .map_err(|error| format!("model artifact is unavailable: {error}"))?;
+    if !artifact.starts_with(root) {
+        return Err("model artifact escapes the configured model store".into());
+    }
+    if !fs::metadata(&artifact)
+        .map_err(|error| format!("model artifact cannot be read: {error}"))?
+        .is_file()
+    {
+        return Err("model artifact must be a regular file".into());
+    }
+    Ok(artifact)
+}
+
+fn generate_with_llama_cli(
+    config: &WorkerConfig,
+    model: &ModelReference,
+    prompt: &str,
+    options: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let Backend::LlamaCli { command } = &config.backend else {
+        return Err("llama-cli backend is not selected".into());
+    };
+    let artifact = artifact_path(config, model)?;
+    let max_tokens = options
+        .get("max_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(256)
+        .min(16_384);
+    let temperature = options
+        .get("temperature")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.2);
+    let output = Command::new(command)
+        .arg("-m")
+        .arg(&artifact)
+        .arg("-p")
+        .arg(prompt)
+        .arg("-n")
+        .arg(max_tokens.to_string())
+        .arg("--temp")
+        .arg(temperature.to_string())
+        .arg("--no-display-prompt")
+        .output()
+        .map_err(|error| format!("could not start llama-cli: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "llama-cli failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| "llama-cli returned invalid UTF-8".to_owned())?
+        .trim()
+        .to_owned();
+    Ok(json!({
+        "text": text,
+        "input_tokens": prompt.split_whitespace().count(),
+        "output_tokens": text.split_whitespace().count()
+    }))
+}
+
+fn handle(
+    request: WorkerRequest,
+    loaded: &Mutex<BTreeSet<String>>,
+    config: &WorkerConfig,
+) -> WorkerResponse {
     if request.protocol != PROTOCOL_VERSION {
         return failure(
             &request,
@@ -61,13 +194,22 @@ fn handle(request: WorkerRequest, loaded: &Mutex<BTreeSet<String>>) -> WorkerRes
                 "protocol": PROTOCOL_VERSION,
                 "capabilities": CAPABILITIES,
                 "max_message_bytes": MAX_MESSAGE_BYTES,
-                "worker": "amphi-slm-worker-fixture"
+                "worker": "amphi-slm-worker",
+                "backend": config.backend_name()
             })),
         ),
         "load" => {
             let Some(key) = model_key(request.model.as_ref()) else {
                 return failure(&request, "INVALID_REQUEST", "load requires a model", false);
             };
+            if let Backend::LlamaCli { .. } = config.backend {
+                let Some(model) = request.model.as_ref() else {
+                    unreachable!()
+                };
+                if let Err(error) = artifact_path(config, model) {
+                    return failure(&request, "MODEL_UNAVAILABLE", &error, false);
+                }
+            }
             loaded.lock().map_or_else(
                 |_| {
                     failure(
@@ -120,14 +262,31 @@ fn handle(request: WorkerRequest, loaded: &Mutex<BTreeSet<String>>) -> WorkerRes
                     false,
                 );
             };
-            response(
-                &request,
-                Some(json!({
+            let Some(model) = request.model.as_ref() else {
+                return failure(
+                    &request,
+                    "INVALID_REQUEST",
+                    "generate requires a model",
+                    false,
+                );
+            };
+            let result = match &config.backend {
+                Backend::Fixture => Ok(json!({
                     "text": format!("fixture response: {prompt}"),
                     "input_tokens": prompt.split_whitespace().count(),
                     "output_tokens": 0
                 })),
-            )
+                Backend::LlamaCli { .. } => generate_with_llama_cli(
+                    config,
+                    model,
+                    prompt,
+                    request.payload.get("options").unwrap_or(&json!({})),
+                ),
+            };
+            match result {
+                Ok(result) => response(&request, Some(result)),
+                Err(error) => failure(&request, "ENGINE_ERROR", &error, true),
+            }
         }
         _ => failure(
             &request,
@@ -138,12 +297,12 @@ fn handle(request: WorkerRequest, loaded: &Mutex<BTreeSet<String>>) -> WorkerRes
     }
 }
 
-fn serve(mut stream: UnixStream, loaded: Arc<Mutex<BTreeSet<String>>>) {
+fn serve(mut stream: UnixStream, loaded: Arc<Mutex<BTreeSet<String>>>, config: WorkerConfig) {
     let Ok(frame) = read_frame(&mut stream) else {
         return;
     };
     let response = match serde_json::from_slice::<WorkerRequest>(&frame) {
-        Ok(request) => handle(request, &loaded),
+        Ok(request) => handle(request, &loaded, &config),
         Err(error) => WorkerResponse {
             protocol: PROTOCOL_VERSION,
             request_id: String::new(),
@@ -168,6 +327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !socket.starts_with('/') {
         return Err("worker socket must be an absolute path".into());
     }
+    let config = WorkerConfig::from_env()?;
     if let Ok(metadata) = fs::metadata(&socket) {
         if !metadata.file_type().is_socket() {
             return Err(format!("refusing to replace non-socket path {socket}").into());
@@ -180,7 +340,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match stream {
             Ok(stream) => {
                 let loaded = Arc::clone(&loaded);
-                thread::spawn(move || serve(stream, loaded));
+                let config = config.clone();
+                thread::spawn(move || serve(stream, loaded, config));
             }
             Err(error) => {
                 let _ = writeln!(std::io::stderr(), "worker accept error: {error}");
