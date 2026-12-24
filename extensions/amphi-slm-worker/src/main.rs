@@ -144,9 +144,15 @@ fn generate_with_llama_cli(
         .get("temperature")
         .and_then(serde_json::Value::as_f64)
         .unwrap_or(0.2);
+    let system_prompt = options
+        .get("system_prompt")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("You are a helpful assistant. Answer the user's request directly. Do not change the subject or invent a different question.");
     let output = Command::new(command)
         .arg("-m")
         .arg(&artifact)
+        .arg("-sys")
+        .arg(system_prompt)
         .arg("-p")
         .arg(prompt)
         .arg("-n")

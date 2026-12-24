@@ -92,12 +92,13 @@ amphi-slm-worker /run/amphi-slm/worker.sock
 The deterministic fixture backend is test-only and must be selected explicitly
 with `AMPHI_SLM_WORKER_BACKEND=fixture`.
 
-The adapter invokes the configured command with `-m`, `-p`, `-n`, `--temp`, and
-`--no-display-prompt`. `max_tokens` and `temperature` are read from the
-`options` document, with bounded/default values. The worker validates that the
-artifact is a regular file inside `AMPHI_SLM_MODEL_STORE` before invoking the
-engine. The actual engine executable and GGUF model are intentionally host
-provisioning responsibilities; this repository does not download either one.
+The adapter invokes the configured command with `-m`, `-sys`, `-p`, `-n`,
+`--temp`, and `--no-display-prompt`. `max_tokens`, `temperature`, and the
+optional `system_prompt` are read from the `options` document, with
+bounded/default values. The worker validates that the artifact is a regular
+file inside `AMPHI_SLM_MODEL_STORE` before invoking the engine. The actual
+engine executable and GGUF model are intentionally host provisioning
+responsibilities; this repository does not download either one.
 
 For a direct worker-to-engine smoke test that does not alter the Amphi SQLTest
 database, assemble the package and run:
