@@ -751,11 +751,36 @@ fn snapshot_text(snapshot: &Value) -> amphi_sdk::Result<String> {
     Ok(text)
 }
 
+fn worker_call(socket: &str, request: amphi_slm_protocol::WorkerRequest) -> amphi_sdk::Result<Value> {
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|value| error("08001", format!("SLM runtime is unavailable: {value}")))?;
+    stream
+        .set_read_timeout(Some(GENERATE_TIMEOUT))
+        .map_err(|value| error("08001", format!("configure SLM request timeout: {value}")))?;
+    stream
+        .set_write_timeout(Some(GENERATE_TIMEOUT))
+        .map_err(|value| error("08001", format!("configure SLM request timeout: {value}")))?;
+    let response = send_request(&mut stream, &request)
+        .map_err(|value| error("08001", format!("SLM request failed: {value}")))?;
+    if response.request_id != request.request_id || response.protocol != PROTOCOL_VERSION {
+        return Err(error("0A000", "SLM runtime protocol is incompatible"));
+    }
+    if !response.ok {
+        return Err(error(
+            "58000",
+            response.error.map(|value| value.message).unwrap_or_else(|| "SLM runtime rejected the request".into()),
+        ));
+    }
+    response.result.ok_or_else(|| error("58000", "SLM runtime response has no result"))
+}
+
 fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::Result<()> {
     let knowledge = host(context, "find_object", json!({"extension": "amphi_slm", "kind": "knowledge", "schema": PUBLIC_SCHEMA, "name": name}))?;
     if knowledge.is_null() { return Err(error("42704", format!("SLM knowledge \"{name}\" is absent"))); }
     let model_name = field_text(&knowledge, "model_name").ok_or_else(|| error("XX000", "SLM knowledge model is absent"))?;
     let source_name = field_text(&knowledge, "source_name").ok_or_else(|| error("XX000", "SLM knowledge source is absent"))?;
+    let model = find_model(context, &model_name)?;
+    host(context, "check_object_privilege", json!({"oid": oid(&model)?, "privilege": "usage"}))?;
     let source = find_source(context, &source_name)?;
     host(context, "check_object_privilege", json!({"oid": oid(&knowledge)?, "privilege": "usage"}))?;
     host(context, "check_object_privilege", json!({"oid": oid(&source)?, "privilege": "usage"}))?;
@@ -768,15 +793,32 @@ fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::R
     let overlap = field_i64(&knowledge, "overlap").and_then(|v| usize::try_from(v).ok()).ok_or_else(|| error("XX000", "SLM knowledge overlap is absent"))?;
     let chars: Vec<char> = text.chars().collect();
     let step = chunk_size - overlap;
-    let mut chunks = Vec::new();
+    let mut chunk_texts = Vec::new();
     let mut start = 0;
     while start < chars.len() {
         let end = (start + chunk_size).min(chars.len());
         let value: String = chars[start..end].iter().collect();
-        if !value.trim().is_empty() { chunks.push(json!({"id": chunks.len() + 1, "text": value})); }
+        if !value.trim().is_empty() { chunk_texts.push(value); }
         if end == chars.len() { break; }
         start += step;
     }
+    if chunk_texts.is_empty() { return Err(error("22023", "SLM knowledge source produced no text chunks")); }
+    let runtime_name = field_text(&model, "runtime_name").ok_or_else(|| error("XX000", "SLM model runtime is absent"))?;
+    let runtime = find_runtime(context, &runtime_name)?;
+    let socket = field_text(&runtime, "socket").ok_or_else(|| error("XX000", "SLM runtime socket is absent"))?;
+    let version = field_i64(&model, "active_version").and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0).ok_or_else(|| error("55000", "SLM model has no active version"))?;
+    let artifact_uri = field_text(&model, "artifact_uri").ok_or_else(|| error("XX000", "SLM model artifact is absent"))?;
+    let sha256 = field_text(&model, "artifact_sha256").ok_or_else(|| error("XX000", "SLM model hash is absent"))?;
+    let embedding = worker_call(&socket, amphi_slm_protocol::WorkerRequest {
+        protocol: PROTOCOL_VERSION,
+        request_id: format!("slm-knowledge-embed-{}-{}", oid(&knowledge)?, field_i64(&knowledge, "revision").unwrap_or(0).saturating_add(1)),
+        operation: "embed".into(),
+        model: Some(amphi_slm_protocol::ModelReference { oid: oid(&model)?, version, artifact_uri, sha256 }),
+        payload: json!({"texts": &chunk_texts}),
+    })?;
+    let vectors = embedding.get("vectors").and_then(Value::as_array).ok_or_else(|| error("58000", "SLM embedding response has no vectors"))?;
+    if vectors.len() != chunk_texts.len() { return Err(error("58000", "SLM embedding count does not match knowledge chunks")); }
+    let chunks = chunk_texts.iter().zip(vectors.iter()).enumerate().map(|(index, (text, vector))| json!({"id": index + 1, "text": text, "vector": vector})).collect::<Vec<_>>();
     let revision = field_i64(&knowledge, "revision").unwrap_or(0).saturating_add(1);
     let source_revision = field_i64(&source, "revision").unwrap_or(0);
     let (uri, path) = knowledge_snapshot_path(&model_name, name, revision)?;
@@ -1094,6 +1136,8 @@ fn knowledge_context(
     knowledge_name: &str,
     question: &str,
     options: &Value,
+    socket: &str,
+    model_reference: &amphi_slm_protocol::ModelReference,
 ) -> amphi_sdk::Result<(String, Value)> {
     let knowledge = function_host("find_extension_object", json!({"extension": "amphi_slm", "kind": "knowledge", "schema": PUBLIC_SCHEMA, "name": knowledge_name}))?;
     if knowledge.is_null() { return Err(error("42704", format!("SLM knowledge \"{knowledge_name}\" is absent"))); }
@@ -1111,16 +1155,38 @@ fn knowledge_context(
         if !(1..=16).contains(&top_k) { return Err(error("22023", "SLM knowledge top_k must be between 1 and 16")); }
         Ok(top_k)
     })?;
-    let query_terms = knowledge_terms(question);
-    let mut ranked = chunks.iter().enumerate().map(|(index, chunk)| {
-        let text = chunk.get("text").and_then(Value::as_str).unwrap_or("");
-        let chunk_terms = knowledge_terms(text);
-        let score = query_terms.iter().filter(|term| chunk_terms.iter().any(|candidate| candidate == *term)).count();
-        (score, index, text)
-    }).collect::<Vec<_>>();
-    ranked.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-    let mut selected = ranked.into_iter().filter(|(score, _, _)| *score > 0).take(top_k).collect::<Vec<_>>();
-    if selected.is_empty() { selected = chunks.iter().enumerate().take(top_k).map(|(index, chunk)| (0, index, chunk.get("text").and_then(Value::as_str).unwrap_or(""))).collect(); }
+    let has_vectors = chunks.iter().all(|chunk| chunk.get("vector").and_then(Value::as_array).is_some());
+    let mut ranked = if has_vectors {
+        let embedding = worker_call(socket, amphi_slm_protocol::WorkerRequest {
+            protocol: PROTOCOL_VERSION,
+            request_id: format!("slm-knowledge-query-{}", oid(&knowledge)?),
+            operation: "embed".into(),
+            model: Some(model_reference.clone()),
+            payload: json!({"texts": [question]}),
+        })?;
+        let query = embedding.get("vectors").and_then(Value::as_array).and_then(|vectors| vectors.first()).and_then(Value::as_array).ok_or_else(|| error("58000", "SLM query embedding has no vector"))?;
+        chunks.iter().enumerate().map(|(index, chunk)| {
+            let values = chunk.get("vector").and_then(Value::as_array).ok_or_else(|| error("XX000", "knowledge chunk has no vector"))?.iter().filter_map(Value::as_f64).collect::<Vec<_>>();
+            if values.len() != query.len() { return Err(error("XX000", "knowledge vector dimensions do not match query embedding")); }
+            let query_values = query.iter().filter_map(Value::as_f64).collect::<Vec<_>>();
+            let dot = values.iter().zip(query_values.iter()).map(|(left, right)| left * right).sum::<f64>();
+            let left_norm = values.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let right_norm = query_values.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let score = if left_norm > 0.0 && right_norm > 0.0 { dot / (left_norm * right_norm) } else { 0.0 };
+            Ok((score, index, chunk.get("text").and_then(Value::as_str).unwrap_or("")))
+        }).collect::<amphi_sdk::Result<Vec<_>>>()?
+    } else {
+        let query_terms = knowledge_terms(question);
+        chunks.iter().enumerate().map(|(index, chunk)| {
+            let text = chunk.get("text").and_then(Value::as_str).unwrap_or("");
+            let chunk_terms = knowledge_terms(text);
+            let score = query_terms.iter().filter(|term| chunk_terms.iter().any(|candidate| candidate == *term)).count() as f64;
+            Ok((score, index, text))
+        }).collect::<amphi_sdk::Result<Vec<_>>>()?
+    };
+    ranked.sort_by(|left, right| right.0.total_cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    let mut selected = ranked.into_iter().filter(|(score, _, _)| *score > 0.0).take(top_k).collect::<Vec<_>>();
+    if selected.is_empty() { selected = chunks.iter().enumerate().take(top_k).map(|(index, chunk)| (0.0, index, chunk.get("text").and_then(Value::as_str).unwrap_or(""))).collect(); }
     let mut encoded = format!("Knowledge chunks from {knowledge_name}, revision {} (selected {} of {}):\n", field_i64(&knowledge, "revision").unwrap_or(0), selected.len(), chunks.len());
     for (_, index, text) in selected { encoded.push_str(&format!("Chunk {}:\n{text}\n---\n", index + 1)); }
     if encoded.len() > ASK_MAX_CONTEXT_BYTES { return Err(error("54000", "SLM knowledge snapshot is too large for one ask; reduce the source or chunk set")); }
@@ -1169,8 +1235,14 @@ fn ask_impl(model: Text, question: Text, options: Doc) -> amphi_sdk::Result<Doc>
     }
     let socket = field_text(&runtime, "socket")
         .ok_or_else(|| error("XX000", "SLM runtime socket is unavailable"))?;
+    let model_reference = amphi_slm_protocol::ModelReference {
+        oid: model_oid,
+        version,
+        artifact_uri: artifact_uri.clone(),
+        sha256: sha256.clone(),
+    };
     let (prompt, citation) = match (options.get("knowledge").and_then(Value::as_str), options.get("source").and_then(Value::as_str)) {
-        (Some(knowledge), _) => { let (prefix, citation) = knowledge_context(&model, knowledge, &question, &options)?; (prefix + &question, citation) }
+        (Some(knowledge), _) => { let (prefix, citation) = knowledge_context(&model, knowledge, &question, &options, &socket, &model_reference)?; (prefix + &question, citation) }
         (None, Some(source)) => { let (prefix, citation) = source_context(&model, source)?; (prefix + &question, citation) }
         (None, None) => (question.clone(), Value::Null),
     };
@@ -1179,12 +1251,7 @@ fn ask_impl(model: Text, question: Text, options: Doc) -> amphi_sdk::Result<Doc>
         protocol: PROTOCOL_VERSION,
         request_id: request_id.clone(),
         operation: "generate".into(),
-        model: Some(amphi_slm_protocol::ModelReference {
-            oid: model_oid,
-            version,
-            artifact_uri,
-            sha256,
-        }),
+        model: Some(model_reference),
         payload: json!({"prompt": prompt, "options": options}),
     };
     let mut stream = UnixStream::connect(&socket)

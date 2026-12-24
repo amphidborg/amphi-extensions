@@ -131,14 +131,15 @@ SELECT ask(
 ```
 
 The source is not refreshed automatically. A later refresh creates the next
-revision; it does not retrain or change the model weights. `SOURCE LIVE` and
-document retrieval/RAG are later extensions of this contract.
+revision; it does not retrain or change the model weights. `SOURCE LIVE` remains
+a later extension of this contract.
 
 ## Knowledge snapshots (RAG MVP)
 
-A knowledge object turns a refreshed source snapshot into bounded text chunks.
-The source remains the user's SQL projection; the extension owns chunking and
-the external snapshot, while the worker only receives the resulting prompt.
+A knowledge object turns a refreshed source snapshot into bounded text chunks
+and, when an embedding backend is configured, a versioned vector index. The
+source remains the user's SQL projection; the extension owns the external
+snapshot, while the worker owns embedding execution and generation.
 
 ```sql
 EXTENSION slm REGISTER KNOWLEDGE product_facts
@@ -152,15 +153,27 @@ SELECT ask(
 );
 ```
 
-`REFRESH KNOWLEDGE` reads the current ready source snapshot, creates a new
-version under `AMPHI_SLM_MODEL_STORE/knowledge/<model>/<knowledge>/`, and
-records the source revision, chunk count and content hash. It does not refresh
-the source automatically. `CHUNK_SIZE` and `OVERLAP` are character limits for
-this MVP; retrieval is bounded context assembly, not an embedding/vector index
-yet. At ask time, the extension ranks chunks by lexical term overlap with the
-question and sends up to `top_k` chunks (default 4, maximum 16); if no term
-matches, it deterministically falls back to the first chunks. `ask` returns a citation such as
+`REFRESH KNOWLEDGE` reads the current ready source snapshot, calls the external
+embedding command in batches, and creates a new version under
+`AMPHI_SLM_MODEL_STORE/knowledge/<model>/<knowledge>/`. It records the source
+revision, chunk count and content hash. It does not refresh the source
+automatically. `CHUNK_SIZE` and `OVERLAP` are character limits for this MVP.
+At ask time, the extension embeds the question, ranks chunks by cosine
+similarity, and sends up to `top_k` chunks (default 4, maximum 16). Legacy
+snapshots without vectors use deterministic lexical fallback. `ask` returns a citation such as
 `{"knowledge":"product_facts","revision":1}`.
+
+The embedding backend is an external executable configured on the worker host:
+
+```bash
+export AMPHI_SLM_EMBEDDING_COMMAND=/usr/local/bin/amphi-embed
+```
+
+The worker writes `{"texts":["..."]}` to its stdin and expects
+`{"vectors":[[0.1,0.2,...],...]}` on stdout. The command is host-provisioned;
+the package does not download an embedding model. `CHECK RUNTIME` does not
+require `embed`, but `REFRESH KNOWLEDGE` returns an error until this command is
+available.
 
 For a direct worker-to-engine smoke test that does not alter the Amphi SQLTest
 database, assemble the package and run:

@@ -25,6 +25,24 @@ spec.loader.exec_module(sqltest)
 root = pathlib.Path(sqltest_path).parents[1]
 workdir = pathlib.Path(tempfile.mkdtemp(prefix="slm-source-e2e-", dir=root / "build"))
 socket_path = "/tmp/amphi-slm-source-e2e.sock"
+embedding_command = workdir / "embedding-backend.py"
+embedding_command.write_text("""#!/usr/bin/env python3
+import hashlib
+import json
+import re
+import sys
+
+payload = json.load(sys.stdin)
+vectors = []
+for text in payload.get("texts", []):
+    vector = [0.0] * 16
+    for term in re.findall(r"[A-Za-z0-9_]+", text.lower()):
+        index = int(hashlib.sha256(term.encode()).hexdigest()[:8], 16) % len(vector)
+        vector[index] += 1.0
+    vectors.append(vector)
+json.dump({"vectors": vectors}, sys.stdout)
+""")
+embedding_command.chmod(0o755)
 worker = None
 
 def run(cluster, sql):
@@ -39,6 +57,7 @@ try:
     worker_env["AMPHI_SLM_WORKER_BACKEND"] = "llama-cli"
     worker_env["AMPHI_SLM_ENGINE_COMMAND"] = engine_command
     worker_env["AMPHI_SLM_MODEL_STORE"] = model_store
+    worker_env["AMPHI_SLM_EMBEDDING_COMMAND"] = str(embedding_command)
     worker = subprocess.Popen(
         [str(pathlib.Path(package_dir) / "bin" / "amphi-slm-worker"), socket_path],
         env=worker_env,

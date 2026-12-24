@@ -65,6 +65,8 @@ SELECT ask('company_bot', 'Which products have low stock?',
 ```
 
 Knowledge refresh is explicit and versioned. It creates bounded text chunks
-outside the Amphi catalog. Ask selects up to `top_k` chunks using deterministic
-lexical overlap (default 4, maximum 16); the current MVP does not build an
-embedding index.
+outside the Amphi catalog. Configure `AMPHI_SLM_EMBEDDING_COMMAND` on the
+worker host to build vectors during refresh. The command receives
+`{"texts":[...]}` on stdin and returns `{"vectors":[[...]...]}` on stdout.
+`ask` embeds the question and selects up to `top_k` chunks by cosine similarity
+(default 4, maximum 16). The extension does not download the embedding model.

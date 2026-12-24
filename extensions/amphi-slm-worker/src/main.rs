@@ -17,7 +17,7 @@ use amphi_slm_protocol::{
 };
 use serde_json::json;
 
-const CAPABILITIES: [&str; 4] = ["health", "load", "unload", "generate"];
+const BASE_CAPABILITIES: [&str; 4] = ["health", "load", "unload", "generate"];
 
 #[derive(Clone, Debug)]
 enum Backend {
@@ -29,6 +29,7 @@ enum Backend {
 struct WorkerConfig {
     backend: Backend,
     model_store: Option<PathBuf>,
+    embedding_command: Option<String>,
 }
 
 impl WorkerConfig {
@@ -38,6 +39,7 @@ impl WorkerConfig {
             "fixture" => Ok(Self {
                 backend: Backend::Fixture,
                 model_store: None,
+                embedding_command: env::var("AMPHI_SLM_EMBEDDING_COMMAND").ok(),
             }),
             "llama-cli" => {
                 let command =
@@ -55,6 +57,7 @@ impl WorkerConfig {
                 Ok(Self {
                     backend: Backend::LlamaCli { command },
                     model_store: Some(store),
+                    embedding_command: env::var("AMPHI_SLM_EMBEDDING_COMMAND").ok(),
                 })
             }
             _ => Err(format!("unsupported AMPHI_SLM_WORKER_BACKEND: {backend}")),
@@ -66,6 +69,14 @@ impl WorkerConfig {
             Backend::Fixture => "fixture",
             Backend::LlamaCli { .. } => "llama-cli",
         }
+    }
+
+    fn capabilities(&self) -> Vec<&'static str> {
+        let mut capabilities = BASE_CAPABILITIES.to_vec();
+        if self.embedding_command.is_some() {
+            capabilities.push("embed");
+        }
+        capabilities
     }
 }
 
@@ -195,6 +206,69 @@ fn clean_engine_output(raw: &str, prompt: &str) -> String {
         .to_owned()
 }
 
+fn embed_with_command(config: &WorkerConfig, texts: &[String]) -> Result<serde_json::Value, String> {
+    let command = config
+        .embedding_command
+        .as_ref()
+        .ok_or_else(|| "AMPHI_SLM_EMBEDDING_COMMAND is not configured".to_owned())?;
+    if texts.is_empty() || texts.len() > 1024 {
+        return Err("embed accepts between 1 and 1024 texts".into());
+    }
+    if texts.iter().any(|text| text.len() > 64 * 1024) {
+        return Err("embed text exceeds the 64 KiB limit".into());
+    }
+    let input = serde_json::to_vec(&json!({"texts": texts}))
+        .map_err(|error| format!("encode embed request: {error}"))?;
+    let mut child = Command::new(command)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not start embedding command: {error}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| "embedding command has no stdin".to_owned())?
+        .write_all(&input)
+        .map_err(|error| format!("write embedding request: {error}"))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("wait for embedding command: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "embedding command failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("embedding command returned invalid JSON: {error}"))?;
+    let vectors = result
+        .get("vectors")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "embedding response must contain vectors".to_owned())?;
+    if vectors.len() != texts.len() || vectors.is_empty() {
+        return Err("embedding response vector count does not match text count".into());
+    }
+    let dimension = vectors[0]
+        .as_array()
+        .map_or(0, Vec::len);
+    if !(1..=4096).contains(&dimension) {
+        return Err("embedding dimension must be between 1 and 4096".into());
+    }
+    for vector in vectors {
+        let values = vector
+            .as_array()
+            .ok_or_else(|| "embedding vector must be an array".to_owned())?;
+        if values.len() != dimension
+            || values.iter().any(|value| !value.as_f64().is_some_and(f64::is_finite))
+        {
+            return Err("embedding vectors must have one finite, consistent dimension".into());
+        }
+    }
+    Ok(json!({"vectors": vectors}))
+}
+
 fn handle(
     request: WorkerRequest,
     loaded: &Mutex<BTreeSet<String>>,
@@ -213,7 +287,7 @@ fn handle(
             &request,
             Some(json!({
                 "protocol": PROTOCOL_VERSION,
-                "capabilities": CAPABILITIES,
+                "capabilities": config.capabilities(),
                 "max_message_bytes": MAX_MESSAGE_BYTES,
                 "worker": "amphi-slm-worker",
                 "backend": config.backend_name()
@@ -307,6 +381,27 @@ fn handle(
             match result {
                 Ok(result) => response(&request, Some(result)),
                 Err(error) => failure(&request, "ENGINE_ERROR", &error, true),
+            }
+        }
+        "embed" => {
+            let Some(values) = request
+                .payload
+                .get("texts")
+                .and_then(serde_json::Value::as_array)
+            else {
+                return failure(&request, "INVALID_REQUEST", "embed requires payload.texts", false);
+            };
+            let Some(texts) = values
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<Vec<_>>>()
+                .map(|texts| texts.into_iter().map(str::to_owned).collect::<Vec<_>>())
+            else {
+                return failure(&request, "INVALID_REQUEST", "embed texts must be strings", false);
+            };
+            match embed_with_command(config, &texts) {
+                Ok(result) => response(&request, Some(result)),
+                Err(error) => failure(&request, "EMBEDDING_ERROR", &error, false),
             }
         }
         _ => failure(
