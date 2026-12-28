@@ -188,11 +188,11 @@ Knowledge refresh is explicit by default. The policy is stored on the
 knowledge object and can be inspected with the extension object metadata:
 
 ```sql
-ALTER KNOWLEDGE product_facts SET REFRESH MODE INCREMENTAL;
-ALTER KNOWLEDGE product_facts SET REFRESH EVERY '1 hour';
+EXTENSION slm ALTER KNOWLEDGE product_facts SET REFRESH MODE INCREMENTAL;
+EXTENSION slm ALTER KNOWLEDGE product_facts SET REFRESH EVERY '1 hour';
 
-ALTER KNOWLEDGE product_facts DISABLE REFRESH;
-ALTER KNOWLEDGE product_facts ENABLE REFRESH;
+EXTENSION slm ALTER KNOWLEDGE product_facts DISABLE REFRESH;
+EXTENSION slm ALTER KNOWLEDGE product_facts ENABLE REFRESH;
 ```
 
 `FULL` is the default. `INCREMENTAL` is the policy recorded for the knowledge

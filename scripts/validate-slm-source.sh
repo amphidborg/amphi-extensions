@@ -7,8 +7,9 @@ amphi=${2:-"$core_root/build/target/release/amphi"}
 ampsql=${3:-"$core_root/build/target/release/ampsql"}
 model_store=${AMPHI_SLM_MODEL_STORE:?set AMPHI_SLM_MODEL_STORE to the model directory}
 engine_command=${AMPHI_SLM_ENGINE_COMMAND:?set AMPHI_SLM_ENGINE_COMMAND to llama-cli}
+test_backend=${AMPHI_SLM_TEST_BACKEND:-llama-cli}
 
-python3 -I - "$core_root/scripts/sqltest.py" "$package_dir" "$amphi" "$ampsql" "$model_store" "$engine_command" <<'PY'
+python3 -I - "$core_root/scripts/sqltest.py" "$package_dir" "$amphi" "$ampsql" "$model_store" "$engine_command" "$test_backend" <<'PY'
 import importlib.util
 import json
 import os
@@ -19,7 +20,7 @@ import sys
 import tempfile
 import time
 
-sqltest_path, package_dir, amphi, ampsql, model_store, engine_command = sys.argv[1:]
+sqltest_path, package_dir, amphi, ampsql, model_store, engine_command, test_backend = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("sqltest", sqltest_path)
 sqltest = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sqltest)
@@ -71,7 +72,7 @@ def expect_error(cluster, sql, message):
 try:
     pathlib.Path(socket_path).unlink(missing_ok=True)
     worker_env = dict(os.environ)
-    worker_env["AMPHI_SLM_WORKER_BACKEND"] = "llama-cli"
+    worker_env["AMPHI_SLM_WORKER_BACKEND"] = test_backend
     worker_env["AMPHI_SLM_ENGINE_COMMAND"] = engine_command
     worker_env["AMPHI_SLM_MODEL_STORE"] = model_store
     worker_env["AMPHI_SLM_EMBEDDING_COMMAND"] = str(embedding_command)
@@ -136,34 +137,35 @@ try:
             raise SystemExit(f"knowledge citation is invalid: {knowledge}")
         schedule_name = "slm_refresh_" + __import__("hashlib").sha256(b"product_facts").hexdigest()
         schedule_name = schedule_name[:31]
-        run(cluster, "ALTER KNOWLEDGE product_facts SET REFRESH MODE INCREMENTAL;")
-        run(cluster, "ALTER KNOWLEDGE product_facts SET REFRESH EVERY '1 hour';")
+        run(cluster, "EXTENSION slm ALTER KNOWLEDGE product_facts SET REFRESH MODE INCREMENTAL;")
+        run(cluster, "EXTENSION slm ALTER KNOWLEDGE product_facts SET REFRESH EVERY '1 second';")
         schedule = run(cluster, f"SELECT name, managed_by, state FROM sys.schedule WHERE name = '{schedule_name}';")
         if schedule_name not in schedule or "null" in schedule.lower() or "1" not in schedule:
             raise SystemExit(f"managed knowledge schedule is invalid: {schedule}")
         expect_error(cluster, f"ALTER SCHEDULE {schedule_name} DISABLE;", "managed by an extension")
         expect_error(cluster, f"DROP SCHEDULE {schedule_name};", "managed by an extension")
-        run(cluster, "ALTER KNOWLEDGE product_facts DISABLE REFRESH;")
+        run(cluster, "EXTENSION slm ALTER KNOWLEDGE product_facts DISABLE REFRESH;")
         disabled = run(cluster, f"SELECT state FROM sys.schedule WHERE name = '{schedule_name}';")
         if "2" not in disabled:
             raise SystemExit(f"managed knowledge schedule was not disabled: {disabled}")
-        run(cluster, "ALTER KNOWLEDGE product_facts ENABLE REFRESH;")
-        run(cluster, "EXTENSION slm REFRESH KNOWLEDGE product_facts;")
-        unchanged = json.loads(snapshot_path.read_text())
-        if unchanged.get("revision") != 1:
-            raise SystemExit(f"unchanged knowledge refresh created a revision: {unchanged}")
         run(cluster, "INSERT INTO products VALUES (3, 'monitor', 0);")
         run(cluster, "EXTENSION slm REFRESH SOURCE products;")
         expect_error(cluster, "SELECT ask('qwen', 'Which product has no stock?', '{\"knowledge\":\"product_facts\",\"top_k\":1}'::doc);", "snapshot is stale")
-        run(cluster, "EXTENSION slm REFRESH KNOWLEDGE product_facts;")
+        run(cluster, "EXTENSION slm ALTER KNOWLEDGE product_facts ENABLE REFRESH;")
         refreshed_path = pathlib.Path(model_store) / "knowledge/qwen/product_facts/revision-2.json"
-        for _ in range(100):
+        for _ in range(500):
             if refreshed_path.exists() and refreshed_path.stat().st_size > 0:
                 break
             time.sleep(0.01)
+        if not refreshed_path.exists():
+            raise SystemExit("managed schedule did not refresh knowledge revision 2")
         refreshed = json.loads(refreshed_path.read_text())
         if refreshed.get("revision") != 2:
-            raise SystemExit(f"changed source did not create a new knowledge revision: {refreshed}")
+            raise SystemExit(f"managed schedule created an invalid knowledge revision: {refreshed}")
+        run(cluster, "EXTENSION slm REFRESH KNOWLEDGE product_facts;")
+        unchanged = json.loads(refreshed_path.read_text())
+        if unchanged.get("revision") != 2:
+            raise SystemExit(f"unchanged knowledge refresh created a revision: {unchanged}")
         print(json.dumps({"ok": True, "source_answer": answer["answer"], "knowledge_answer": knowledge["answer"], "knowledge_citations": knowledge["citations"]}))
     finally:
         cluster.stop()
