@@ -137,6 +137,7 @@ try:
             raise SystemExit(f"knowledge citation is invalid: {knowledge}")
         schedule_name = "slm_refresh_" + __import__("hashlib").sha256(b"product_facts").hexdigest()
         schedule_name = schedule_name[:31]
+        run(cluster, "EXTENSION slm ALTER KNOWLEDGE product_facts SET REFRESH MODE FULL;")
         run(cluster, "EXTENSION slm ALTER KNOWLEDGE product_facts SET REFRESH MODE INCREMENTAL;")
         run(cluster, "EXTENSION slm ALTER KNOWLEDGE product_facts SET REFRESH EVERY '1 second';")
         schedule = run(cluster, f"SELECT name, managed_by, state FROM sys.schedule WHERE name = '{schedule_name}';")
