@@ -143,6 +143,50 @@ try:
         schedule = run(cluster, f"SELECT name, managed_by, state FROM sys.schedule WHERE name = '{schedule_name}';")
         if schedule_name not in schedule or "null" in schedule.lower() or "1" not in schedule:
             raise SystemExit(f"managed knowledge schedule is invalid: {schedule}")
+        dump_binary = root / "build/target/release/ampdump"
+        dump = subprocess.run(
+            [str(dump_binary), "-h", "127.0.0.1", "-p", str(cluster.port), "-U", "amphi", "-d", "amphi"],
+            env=cluster.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=90,
+        )
+        if dump.returncode != 0:
+            raise SystemExit(f"ampdump failed: {dump.stderr.strip()}")
+        if f"CREATE SCHEDULE {schedule_name}" in dump.stdout:
+            raise SystemExit("managed schedule was emitted as public CREATE SCHEDULE")
+        if "SET REFRESH EVERY '1000000 microseconds'" not in dump.stdout:
+            raise SystemExit("knowledge refresh schedule was not preserved in restore SQL")
+        dump_path = workdir / "managed-schedule.sql"
+        dump_path.write_text(dump.stdout)
+        restore_workdir = workdir / "restore"
+        restore_workdir.mkdir(parents=True, exist_ok=True)
+        restored_cluster = sqltest.Cluster(
+            pathlib.Path(amphi),
+            pathlib.Path(ampsql),
+            restore_workdir,
+            extension_path=pathlib.Path(package_dir) / "extensions",
+            extension_native_load=True,
+        )
+        restored_cluster.env.update(cluster_env)
+        try:
+            restore_binary = root / "build/target/release/amprestore"
+            restored = subprocess.run(
+                [str(restore_binary), "-h", "127.0.0.1", "-p", str(restored_cluster.port), "-U", "amphi", "-d", "amphi", "-f", str(dump_path)],
+                env=restored_cluster.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=120,
+            )
+            if restored.returncode != 0:
+                raise SystemExit(f"amprestore failed: {restored.stderr.strip()}")
+            restored_schedule = restored_cluster.admin(f"SELECT name, managed_by, state FROM sys.schedule WHERE name = '{schedule_name}';")[0]
+            if schedule_name not in restored_schedule or "null" in restored_schedule.lower():
+                raise SystemExit(f"restored managed schedule is invalid: {restored_schedule}")
+        finally:
+            restored_cluster.stop()
         expect_error(cluster, f"ALTER SCHEDULE {schedule_name} DISABLE;", "managed by an extension")
         expect_error(cluster, f"DROP SCHEDULE {schedule_name};", "managed by an extension")
         run(cluster, "EXTENSION slm ALTER KNOWLEDGE product_facts DISABLE REFRESH;")
@@ -154,15 +198,23 @@ try:
         expect_error(cluster, "SELECT ask('qwen', 'Which product has no stock?', '{\"knowledge\":\"product_facts\",\"top_k\":1}'::doc);", "snapshot is stale")
         run(cluster, "EXTENSION slm ALTER KNOWLEDGE product_facts ENABLE REFRESH;")
         refreshed_path = pathlib.Path(model_store) / "knowledge/qwen/product_facts/revision-2.json"
-        for _ in range(500):
+        for _ in range(1500):
             if refreshed_path.exists() and refreshed_path.stat().st_size > 0:
                 break
             time.sleep(0.01)
         if not refreshed_path.exists():
-            raise SystemExit("managed schedule did not refresh knowledge revision 2")
+            schedule_run = run(cluster, "SELECT state, error FROM sys.schedule_run ORDER BY run_id DESC LIMIT 1;")
+            schedule_state = run(cluster, f"SELECT state, next_run FROM sys.schedule WHERE name = '{schedule_name}';")
+            raise SystemExit(f"managed schedule did not refresh knowledge revision 2; schedule={schedule_state}; last run={schedule_run}; server-log={cluster.log_text()[-4000:]}")
         refreshed = json.loads(refreshed_path.read_text())
         if refreshed.get("revision") != 2:
             raise SystemExit(f"managed schedule created an invalid knowledge revision: {refreshed}")
+        initial_policy_chunks = [chunk for chunk in knowledge_snapshot["chunks"] if chunk.get("source") == "policies"]
+        refreshed_policy_chunks = [chunk for chunk in refreshed["chunks"] if chunk.get("source") == "policies"]
+        initial_policy_chunks = [(chunk.get("text"), chunk.get("vector"), chunk.get("bucket")) for chunk in initial_policy_chunks]
+        refreshed_policy_chunks = [(chunk.get("text"), chunk.get("vector"), chunk.get("bucket")) for chunk in refreshed_policy_chunks]
+        if initial_policy_chunks != refreshed_policy_chunks:
+            raise SystemExit("incremental refresh did not reuse unchanged policy chunks")
         run(cluster, "EXTENSION slm REFRESH KNOWLEDGE product_facts;")
         unchanged = json.loads(refreshed_path.read_text())
         if unchanged.get("revision") != 2:

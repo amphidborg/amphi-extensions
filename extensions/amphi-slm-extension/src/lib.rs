@@ -111,15 +111,41 @@ fn parse_refresh_interval(value: &str) -> amphi_sdk::Result<u64> {
         "minute" | "minutes" => 60,
         "hour" | "hours" => 3_600,
         "day" | "days" => 86_400,
-        _ => return Err(error("22023", "refresh interval unit must be seconds, minutes, hours or days")),
+        "microsecond" | "microseconds" => 0,
+        _ => return Err(error("22023", "refresh interval unit must be microseconds, seconds, minutes, hours or days")),
     };
+    if parts[1].eq_ignore_ascii_case("microsecond") || parts[1].eq_ignore_ascii_case("microseconds") {
+        return Ok(amount);
+    }
     amount.checked_mul(multiplier).and_then(|seconds| seconds.checked_mul(1_000_000)).ok_or_else(|| error("22023", "refresh interval is too large"))
+}
+
+fn knowledge_restore_sql(object: &Value) -> amphi_sdk::Result<String> {
+    let name = object.get("name").and_then(Value::as_str).ok_or_else(|| error("XX000", "SLM knowledge name is absent"))?;
+    let model_name = field_text(object, "model_name").ok_or_else(|| error("XX000", "SLM knowledge model is absent"))?;
+    let source_names = knowledge_source_names(object)?;
+    let source_sql = if source_names.len() == 1 { format!("SOURCE {}", source_names[0]) } else { format!("SOURCES {}", source_names.join(",")) };
+    let chunk_size = field_i64(object, "chunk_size").ok_or_else(|| error("XX000", "SLM knowledge chunk size is absent"))?;
+    let overlap = field_i64(object, "overlap").ok_or_else(|| error("XX000", "SLM knowledge overlap is absent"))?;
+    let mut sql = format!("EXTENSION slm REGISTER KNOWLEDGE {name} MODEL {model_name} {source_sql} CHUNK_SIZE {chunk_size} OVERLAP {overlap};");
+    if let Some(mode) = field_text(object, "refresh_mode") {
+        sql.push_str(&format!(" EXTENSION slm ALTER KNOWLEDGE {name} SET REFRESH MODE {};", mode.to_ascii_uppercase()));
+    }
+    if let Some(every_us) = field_i64(object, "schedule_every_us").and_then(|value| u64::try_from(value).ok()).filter(|value| *value > 0) {
+        sql.push_str(&format!(" EXTENSION slm ALTER KNOWLEDGE {name} SET REFRESH EVERY '{every_us} microseconds';"));
+        if field_text(object, "schedule_state").as_deref() == Some("disabled") {
+            sql.push_str(&format!(" EXTENSION slm ALTER KNOWLEDGE {name} DISABLE REFRESH;"));
+        }
+    }
+    Ok(sql)
 }
 
 fn alter_knowledge_fields(context: *const CommandContext, knowledge: &Value, replacements: &[(&str, Value)]) -> amphi_sdk::Result<()> {
     host(context, "check_object_privilege", json!({"oid": oid(knowledge)?, "privilege": "usage"}))?;
     let fields = updated_fields(knowledge, replacements)?;
-    host(context, "alter_object", json!({"oid": oid(knowledge)?, "format_version": 1, "fields": fields, "dependencies": knowledge.get("dependencies").cloned().unwrap_or_else(|| json!([]))}))?;
+    let mut updated = knowledge.clone();
+    updated["fields"] = Value::Array(fields.clone());
+    host(context, "alter_object", json!({"oid": oid(knowledge)?, "format_version": 1, "fields": fields, "dependencies": knowledge.get("dependencies").cloned().unwrap_or_else(|| json!([])), "restore_sql": knowledge_restore_sql(&updated)?}))?;
     Ok(())
 }
 
@@ -885,6 +911,32 @@ fn worker_call(socket: &str, request: amphi_slm_protocol::WorkerRequest) -> amph
     response.result.ok_or_else(|| error("58000", "SLM runtime response has no result"))
 }
 
+fn knowledge_text_chunks(
+    text: &str,
+    chunk_size: usize,
+    overlap: usize,
+) -> amphi_sdk::Result<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let step = chunk_size - overlap;
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let end = (start + chunk_size).min(chars.len());
+        let value: String = chars[start..end].iter().collect();
+        if !value.trim().is_empty() {
+            chunks.push(value);
+        }
+        if end == chars.len() {
+            break;
+        }
+        start += step;
+    }
+    if chunks.is_empty() {
+        return Err(error("22023", "SLM knowledge source produced no text chunks"));
+    }
+    Ok(chunks)
+}
+
 fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::Result<()> {
     let knowledge = host(context, "find_object", json!({"extension": "amphi_slm", "kind": "knowledge", "schema": PUBLIC_SCHEMA, "name": name}))?;
     if knowledge.is_null() { return Err(error("42704", format!("SLM knowledge \"{name}\" is absent"))); }
@@ -894,7 +946,7 @@ fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::R
     host(context, "check_object_privilege", json!({"oid": oid(&model)?, "privilege": "usage"}))?;
     host(context, "check_object_privilege", json!({"oid": oid(&knowledge)?, "privilege": "usage"}))?;
     let mut source_revisions = Vec::new();
-    let mut text = String::new();
+    let mut source_texts = Vec::new();
     for source_name in &source_names {
         let source = find_source(context, source_name)?;
         host(context, "check_object_privilege", json!({"oid": oid(&source)?, "privilege": "usage"}))?;
@@ -902,9 +954,9 @@ fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::R
         let source_uri = field_text(&source, "snapshot_uri").ok_or_else(|| error("55000", format!("SLM knowledge source \"{source_name}\" has no snapshot")))?;
         let source_bytes = fs::read(resolve_store_file(&source_uri)?).map_err(|value| error("58P01", format!("could not read SLM source snapshot: {value}")))?;
         let source_snapshot: Value = serde_json::from_slice(&source_bytes).map_err(|value| error("XX000", format!("invalid SLM source snapshot: {value}")))?;
-        text.push_str(&format!("Source {source_name}:\n"));
-        text.push_str(&snapshot_text(&source_snapshot)?);
-        source_revisions.push(json!({"source": source_name, "revision": field_i64(&source, "revision").unwrap_or(0)}));
+        let revision = field_i64(&source, "revision").unwrap_or(0);
+        source_texts.push((source_name.clone(), revision, format!("Source {source_name}:\n{}", snapshot_text(&source_snapshot)?)));
+        source_revisions.push(json!({"source": source_name, "revision": revision}));
     }
     let source_revision_value = serde_json::to_string(&source_revisions)
         .map_err(|value| error("XX000", format!("could not encode SLM source revisions: {value}")))?;
@@ -916,37 +968,69 @@ fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::R
     }
     let chunk_size = field_i64(&knowledge, "chunk_size").and_then(|v| usize::try_from(v).ok()).ok_or_else(|| error("XX000", "SLM knowledge chunk size is absent"))?;
     let overlap = field_i64(&knowledge, "overlap").and_then(|v| usize::try_from(v).ok()).ok_or_else(|| error("XX000", "SLM knowledge overlap is absent"))?;
-    let chars: Vec<char> = text.chars().collect();
-    let step = chunk_size - overlap;
-    let mut chunk_texts = Vec::new();
-    let mut start = 0;
-    while start < chars.len() {
-        let end = (start + chunk_size).min(chars.len());
-        let value: String = chars[start..end].iter().collect();
-        if !value.trim().is_empty() { chunk_texts.push(value); }
-        if end == chars.len() { break; }
-        start += step;
+    let incremental = field_text(&knowledge, "refresh_mode").as_deref() == Some("incremental");
+    let previous = if incremental {
+        field_text(&knowledge, "snapshot_uri")
+            .filter(|value| !value.is_empty())
+            .and_then(|uri| fs::read(resolve_store_file(&uri).ok()?).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    } else {
+        None
+    };
+    let previous_chunks = previous.as_ref().and_then(|snapshot| snapshot.get("chunks")).and_then(Value::as_array);
+    let previous_revisions = previous.as_ref().and_then(|snapshot| snapshot.get("source_revisions")).and_then(Value::as_array);
+    let can_reuse = previous_chunks.is_some_and(|chunks| chunks.iter().all(|chunk| chunk.get("source").and_then(Value::as_str).is_some()))
+        && previous_revisions.is_some();
+    let mut chunks = Vec::new();
+    let mut pending = Vec::new();
+    for (source_name, revision, text) in source_texts {
+        let unchanged = can_reuse && previous_revisions.is_some_and(|revisions| {
+            revisions.iter().any(|value| {
+                value.get("source").and_then(Value::as_str) == Some(source_name.as_str())
+                    && value.get("revision").and_then(Value::as_i64) == Some(revision)
+            })
+        });
+        if unchanged {
+            let reused = previous_chunks.unwrap().iter().filter(|chunk| chunk.get("source").and_then(Value::as_str) == Some(source_name.as_str())).cloned().collect::<Vec<_>>();
+            if !reused.is_empty() {
+                chunks.extend(reused);
+                continue;
+            }
+        }
+        for text in knowledge_text_chunks(&text, chunk_size, overlap)? {
+            pending.push((source_name.clone(), text));
+        }
     }
-    if chunk_texts.is_empty() { return Err(error("22023", "SLM knowledge source produced no text chunks")); }
+    if chunks.is_empty() && pending.is_empty() {
+        return Err(error("22023", "SLM knowledge produced no text chunks"));
+    }
     let runtime_name = field_text(&model, "runtime_name").ok_or_else(|| error("XX000", "SLM model runtime is absent"))?;
     let runtime = find_runtime(context, &runtime_name)?;
     let socket = field_text(&runtime, "socket").ok_or_else(|| error("XX000", "SLM runtime socket is absent"))?;
     let version = field_i64(&model, "active_version").and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0).ok_or_else(|| error("55000", "SLM model has no active version"))?;
     let artifact_uri = field_text(&model, "artifact_uri").ok_or_else(|| error("XX000", "SLM model artifact is absent"))?;
     let sha256 = field_text(&model, "artifact_sha256").ok_or_else(|| error("XX000", "SLM model hash is absent"))?;
-    let embedding = worker_call(&socket, amphi_slm_protocol::WorkerRequest {
+    let pending_texts = pending.iter().map(|(_, text)| text.clone()).collect::<Vec<_>>();
+    let vectors = if pending_texts.is_empty() {
+        Vec::new()
+    } else {
+        let embedding = worker_call(&socket, amphi_slm_protocol::WorkerRequest {
         protocol: PROTOCOL_VERSION,
         request_id: format!("slm-knowledge-embed-{}-{}", oid(&knowledge)?, field_i64(&knowledge, "revision").unwrap_or(0).saturating_add(1)),
         operation: "embed".into(),
         model: Some(amphi_slm_protocol::ModelReference { oid: oid(&model)?, version, artifact_uri, sha256 }),
-        payload: json!({"texts": &chunk_texts}),
-    })?;
-    let vectors = embedding.get("vectors").and_then(Value::as_array).ok_or_else(|| error("58000", "SLM embedding response has no vectors"))?;
-    if vectors.len() != chunk_texts.len() { return Err(error("58000", "SLM embedding count does not match knowledge chunks")); }
-    let chunks = chunk_texts.iter().zip(vectors.iter()).enumerate().map(|(index, (text, vector))| {
+        payload: json!({"texts": &pending_texts}),
+        })?;
+        embedding.get("vectors").and_then(Value::as_array).cloned().ok_or_else(|| error("58000", "SLM embedding response has no vectors"))?
+    };
+    if vectors.len() != pending.len() { return Err(error("58000", "SLM embedding count does not match knowledge chunks")); }
+    for ((source_name, text), vector) in pending.iter().zip(vectors.iter()) {
         let bucket = knowledge_bucket(vector)?;
-        Ok(json!({"id": index + 1, "text": text, "vector": vector, "bucket": bucket}))
-    }).collect::<amphi_sdk::Result<Vec<_>>>()?;
+        chunks.push(json!({"source": source_name, "text": text, "vector": vector, "bucket": bucket}));
+    }
+    for (index, chunk) in chunks.iter_mut().enumerate() {
+        chunk["id"] = json!(index + 1);
+    }
     let revision = field_i64(&knowledge, "revision").unwrap_or(0).saturating_add(1);
     let (uri, path) = knowledge_snapshot_path(&model_name, name, revision)?;
     let payload = json!({"format_version": 1, "model": model_name, "knowledge": name, "revision": revision, "sources": source_names, "source_revisions": source_revisions, "chunk_size": chunk_size, "overlap": overlap, "index": {"algorithm": "lsh-sign", "bits": KNOWLEDGE_LSH_BITS}, "chunks": chunks});

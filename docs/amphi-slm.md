@@ -172,9 +172,11 @@ their individual revisions in the knowledge snapshot.
 Before using a knowledge snapshot, `ask` compares those recorded revisions
 with the current source revisions. If any source changed, `ask` fails with a
 stale-snapshot error until `REFRESH KNOWLEDGE` runs. Repeating refresh without
-source changes is a no-op and preserves the current knowledge revision. When a
-source changes, this MVP rebuilds the combined index as the next revision;
-partial chunk reuse is a later optimization.
+source changes is a no-op and preserves the current knowledge revision. In
+`FULL` mode, a changed source rebuilds the combined index. In `INCREMENTAL`
+mode, chunks and vectors belonging to unchanged sources are carried forward;
+only changed sources are rechunked and sent to the embedding backend. Legacy
+snapshots without per-chunk source metadata fall back to a full rebuild once.
 
 The persisted vector snapshot also stores an 8-bit sign-LSH bucket for each
 chunk. Retrieval first considers the matching bucket and one-bit neighbors; if
@@ -195,10 +197,10 @@ EXTENSION slm ALTER KNOWLEDGE product_facts DISABLE REFRESH;
 EXTENSION slm ALTER KNOWLEDGE product_facts ENABLE REFRESH;
 ```
 
-`FULL` is the default. `INCREMENTAL` is the policy recorded for the knowledge
-object; the current MVP still rebuilds the combined index when a source changes
-and does not yet reuse unchanged chunks. That reuse is a later implementation
-step, not a different SQL contract.
+`FULL` is the default. In `INCREMENTAL` mode, the extension reuses the chunks
+and vectors of source snapshots whose revision did not change. A legacy
+knowledge snapshot without source metadata is rebuilt fully once so it can be
+migrated to the current format.
 
 `SET REFRESH EVERY` creates or updates a schedule owned by the knowledge object.
 The generated schedule is visible through `sys.schedule` so operators can see
