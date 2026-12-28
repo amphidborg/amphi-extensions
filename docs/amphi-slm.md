@@ -182,6 +182,32 @@ that candidate set cannot satisfy `top_k`, it falls back to the full snapshot.
 This is an approximate prefilter, not a replacement for a production HNSW/ANN
 service, and makes the fallback behavior explicit.
 
+### Knowledge refresh policy
+
+Knowledge refresh is explicit by default. The policy is stored on the
+knowledge object and can be inspected with the extension object metadata:
+
+```sql
+ALTER KNOWLEDGE product_facts SET REFRESH MODE INCREMENTAL;
+ALTER KNOWLEDGE product_facts SET REFRESH EVERY '1 hour';
+
+ALTER KNOWLEDGE product_facts DISABLE REFRESH;
+ALTER KNOWLEDGE product_facts ENABLE REFRESH;
+```
+
+`FULL` is the default. `INCREMENTAL` is the policy recorded for the knowledge
+object; the current MVP still rebuilds the combined index when a source changes
+and does not yet reuse unchanged chunks. That reuse is a later implementation
+step, not a different SQL contract.
+
+`SET REFRESH EVERY` creates or updates a schedule owned by the knowledge object.
+The generated schedule is visible through `sys.schedule` so operators can see
+its next run and state, but it is managed by the extension. Direct
+`ALTER SCHEDULE` and `DROP SCHEDULE` against that entry are rejected. Use the
+knowledge commands above to change or disable it. The schedule executes the
+same `EXTENSION slm REFRESH KNOWLEDGE ...` command that an administrator would
+run manually.
+
 The embedding backend is an external executable configured on the worker host:
 
 ```bash

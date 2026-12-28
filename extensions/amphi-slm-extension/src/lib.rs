@@ -94,6 +94,59 @@ fn valid_socket(value: &str) -> bool {
     value.starts_with('/') && value.len() <= 4096 && !value.as_bytes().contains(&0)
 }
 
+fn refresh_schedule_name(knowledge: &str) -> String {
+    let mut digest = sha2::Sha256::new();
+    digest.update(knowledge.as_bytes());
+    format!("slm_refresh_{:x}", digest.finalize())[..31].to_owned()
+}
+
+fn parse_refresh_interval(value: &str) -> amphi_sdk::Result<u64> {
+    let parts = value.split_whitespace().collect::<Vec<_>>();
+    if parts.len() != 2 {
+        return Err(error("22023", "refresh interval must be '<number> <unit>'"));
+    }
+    let amount = parts[0].parse::<u64>().map_err(|_| error("22023", "refresh interval amount must be an integer"))?;
+    let multiplier = match parts[1].to_ascii_lowercase().as_str() {
+        "second" | "seconds" => 1_u64,
+        "minute" | "minutes" => 60,
+        "hour" | "hours" => 3_600,
+        "day" | "days" => 86_400,
+        _ => return Err(error("22023", "refresh interval unit must be seconds, minutes, hours or days")),
+    };
+    amount.checked_mul(multiplier).and_then(|seconds| seconds.checked_mul(1_000_000)).ok_or_else(|| error("22023", "refresh interval is too large"))
+}
+
+fn alter_knowledge_fields(context: *const CommandContext, knowledge: &Value, replacements: &[(&str, Value)]) -> amphi_sdk::Result<()> {
+    host(context, "check_object_privilege", json!({"oid": oid(knowledge)?, "privilege": "usage"}))?;
+    let fields = updated_fields(knowledge, replacements)?;
+    host(context, "alter_object", json!({"oid": oid(knowledge)?, "format_version": 1, "fields": fields, "dependencies": knowledge.get("dependencies").cloned().unwrap_or_else(|| json!([]))}))?;
+    Ok(())
+}
+
+fn alter_knowledge_mode(context: *const CommandContext, name: &str, mode: &str) -> amphi_sdk::Result<()> {
+    if !matches!(mode, "FULL" | "INCREMENTAL") { return Err(error("22023", "refresh mode must be FULL or INCREMENTAL")); }
+    let knowledge = host(context, "find_object", json!({"extension": "amphi_slm", "kind": "knowledge", "schema": PUBLIC_SCHEMA, "name": name}))?;
+    if knowledge.is_null() { return Err(error("42704", format!("SLM knowledge \"{name}\" is absent"))); }
+    alter_knowledge_fields(context, &knowledge, &[("refresh_mode", json!(mode.to_ascii_lowercase()))])
+}
+
+fn alter_knowledge_schedule(context: *const CommandContext, name: &str, interval: &str) -> amphi_sdk::Result<()> {
+    let knowledge = host(context, "find_object", json!({"extension": "amphi_slm", "kind": "knowledge", "schema": PUBLIC_SCHEMA, "name": name}))?;
+    if knowledge.is_null() { return Err(error("42704", format!("SLM knowledge \"{name}\" is absent"))); }
+    let every_us = parse_refresh_interval(interval)?;
+    let schedule_name = refresh_schedule_name(name);
+    host(context, "create_managed_schedule", json!({"managed_by": oid(&knowledge)?, "name": schedule_name, "every_us": every_us, "sql": format!("EXTENSION slm REFRESH KNOWLEDGE {name};")}))?;
+    alter_knowledge_fields(context, &knowledge, &[("schedule_name", json!(refresh_schedule_name(name))), ("schedule_every_us", json!(every_us as i64)), ("schedule_state", json!("enabled"))])
+}
+
+fn alter_knowledge_schedule_state(context: *const CommandContext, name: &str, enabled: bool) -> amphi_sdk::Result<()> {
+    let knowledge = host(context, "find_object", json!({"extension": "amphi_slm", "kind": "knowledge", "schema": PUBLIC_SCHEMA, "name": name}))?;
+    if knowledge.is_null() { return Err(error("42704", format!("SLM knowledge \"{name}\" is absent"))); }
+    let schedule_name = field_text(&knowledge, "schedule_name").filter(|value| !value.is_empty()).ok_or_else(|| error("55000", "SLM knowledge has no refresh schedule"))?;
+    host(context, "alter_managed_schedule", json!({"managed_by": oid(&knowledge)?, "name": schedule_name, "enabled": enabled}))?;
+    alter_knowledge_fields(context, &knowledge, &[("schedule_state", json!(if enabled { "enabled" } else { "disabled" }))])
+}
+
 fn model_store_root() -> amphi_sdk::Result<PathBuf> {
     let value = std::env::var(MODEL_STORE_ENV).map_err(|_| {
         error(
@@ -232,6 +285,12 @@ fn normalized(tokens: Vec<String>) -> Vec<String> {
                         | "REFRESH"
                         | "KNOWLEDGE"
                         | "SOURCES"
+                        | "MODE"
+                        | "FULL"
+                        | "INCREMENTAL"
+                        | "EVERY"
+                        | "DISABLE"
+                        | "ENABLE"
                         | "CHUNK_SIZE"
                         | "OVERLAP"
                         | "ALTER"
@@ -722,6 +781,7 @@ fn create_knowledge(
             {"name": "model_name", "value": model_name}, {"name": "source_name", "value": source_names[0]},
             {"name": "source_names", "value": serde_json::to_string(source_names).map_err(|_| error("XX000", "could not encode SLM knowledge sources"))?},
             {"name": "chunk_size", "value": chunk_size as i64}, {"name": "overlap", "value": overlap as i64},
+            {"name": "refresh_mode", "value": "full"}, {"name": "schedule_name", "value": ""}, {"name": "schedule_every_us", "value": 0}, {"name": "schedule_state", "value": ""},
             {"name": "status", "value": "registered"}, {"name": "snapshot_uri", "value": ""},
             {"name": "source_revision", "value": 0}, {"name": "revision", "value": 0},
             {"name": "chunk_count", "value": 0}, {"name": "content_sha256", "value": ""}
@@ -1474,6 +1534,28 @@ fn run(context: *const CommandContext, command: &str) -> amphi_sdk::Result<()> {
         }
         [refresh, source, name] if refresh == "REFRESH" && source == "SOURCE" => {
             refresh_source(context, name)
+        }
+        [alter, knowledge, name, set, refresh, mode, value]
+            if alter == "ALTER" && knowledge == "KNOWLEDGE" && set == "SET"
+                && refresh == "REFRESH" && mode == "MODE" =>
+        {
+            alter_knowledge_mode(context, name, value)
+        }
+        [alter, knowledge, name, set, refresh, every, interval]
+            if alter == "ALTER" && knowledge == "KNOWLEDGE" && set == "SET"
+                && refresh == "REFRESH" && every == "EVERY" =>
+        {
+            alter_knowledge_schedule(context, name, interval)
+        }
+        [alter, knowledge, name, disable, refresh]
+            if alter == "ALTER" && knowledge == "KNOWLEDGE" && disable == "DISABLE" && refresh == "REFRESH" =>
+        {
+            alter_knowledge_schedule_state(context, name, false)
+        }
+        [alter, knowledge, name, enable, refresh]
+            if alter == "ALTER" && knowledge == "KNOWLEDGE" && enable == "ENABLE" && refresh == "REFRESH" =>
+        {
+            alter_knowledge_schedule_state(context, name, true)
         }
         [register, knowledge, name, model, model_name, source, source_name, chunk_key, chunk_size, overlap_key, overlap]
             if register == "REGISTER" && knowledge == "KNOWLEDGE" && model == "MODEL"

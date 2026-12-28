@@ -134,6 +134,20 @@ try:
             raise SystemExit(f"knowledge context was not used correctly: {knowledge}")
         if knowledge.get("citations") != [{"knowledge": "product_facts", "revision": 1}]:
             raise SystemExit(f"knowledge citation is invalid: {knowledge}")
+        schedule_name = "slm_refresh_" + __import__("hashlib").sha256(b"product_facts").hexdigest()
+        schedule_name = schedule_name[:31]
+        run(cluster, "ALTER KNOWLEDGE product_facts SET REFRESH MODE INCREMENTAL;")
+        run(cluster, "ALTER KNOWLEDGE product_facts SET REFRESH EVERY '1 hour';")
+        schedule = run(cluster, f"SELECT name, managed_by, state FROM sys.schedule WHERE name = '{schedule_name}';")
+        if schedule_name not in schedule or "null" in schedule.lower() or "1" not in schedule:
+            raise SystemExit(f"managed knowledge schedule is invalid: {schedule}")
+        expect_error(cluster, f"ALTER SCHEDULE {schedule_name} DISABLE;", "managed by an extension")
+        expect_error(cluster, f"DROP SCHEDULE {schedule_name};", "managed by an extension")
+        run(cluster, "ALTER KNOWLEDGE product_facts DISABLE REFRESH;")
+        disabled = run(cluster, f"SELECT state FROM sys.schedule WHERE name = '{schedule_name}';")
+        if "2" not in disabled:
+            raise SystemExit(f"managed knowledge schedule was not disabled: {disabled}")
+        run(cluster, "ALTER KNOWLEDGE product_facts ENABLE REFRESH;")
         run(cluster, "EXTENSION slm REFRESH KNOWLEDGE product_facts;")
         unchanged = json.loads(snapshot_path.read_text())
         if unchanged.get("revision") != 1:
