@@ -73,3 +73,8 @@ worker host to build vectors during refresh. The command receives
 Snapshots persist an 8-bit sign-LSH bucket to prefilter candidates, with a full
 scan fallback when the bucket neighborhood is too small; a production ANN
 service remains a future option.
+
+The knowledge snapshot records each source revision. `ask` rejects a stale
+knowledge snapshot after a source refresh; repeating `REFRESH KNOWLEDGE` with
+unchanged sources is a no-op. A changed source currently rebuilds the combined
+index as a new revision.

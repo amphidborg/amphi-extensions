@@ -63,6 +63,11 @@ def parse_result(cluster, sql):
     except json.JSONDecodeError as error:
         raise SystemExit(f"SQL did not return JSON: {sql}; output={output!r}") from error
 
+def expect_error(cluster, sql, message):
+    output, expired = cluster.admin(sql, timeout=90)
+    if expired or message.lower() not in output.lower():
+        raise SystemExit(f"expected SQL error containing {message!r}: {sql}; output={output!r}")
+
 try:
     pathlib.Path(socket_path).unlink(missing_ok=True)
     worker_env = dict(os.environ)
@@ -129,6 +134,22 @@ try:
             raise SystemExit(f"knowledge context was not used correctly: {knowledge}")
         if knowledge.get("citations") != [{"knowledge": "product_facts", "revision": 1}]:
             raise SystemExit(f"knowledge citation is invalid: {knowledge}")
+        run(cluster, "EXTENSION slm REFRESH KNOWLEDGE product_facts;")
+        unchanged = json.loads(snapshot_path.read_text())
+        if unchanged.get("revision") != 1:
+            raise SystemExit(f"unchanged knowledge refresh created a revision: {unchanged}")
+        run(cluster, "INSERT INTO products VALUES (3, 'monitor', 0);")
+        run(cluster, "EXTENSION slm REFRESH SOURCE products;")
+        expect_error(cluster, "SELECT ask('qwen', 'Which product has no stock?', '{\"knowledge\":\"product_facts\",\"top_k\":1}'::doc);", "snapshot is stale")
+        run(cluster, "EXTENSION slm REFRESH KNOWLEDGE product_facts;")
+        refreshed_path = pathlib.Path(model_store) / "knowledge/qwen/product_facts/revision-2.json"
+        for _ in range(100):
+            if refreshed_path.exists() and refreshed_path.stat().st_size > 0:
+                break
+            time.sleep(0.01)
+        refreshed = json.loads(refreshed_path.read_text())
+        if refreshed.get("revision") != 2:
+            raise SystemExit(f"changed source did not create a new knowledge revision: {refreshed}")
         print(json.dumps({"ok": True, "source_answer": answer["answer"], "knowledge_answer": knowledge["answer"], "knowledge_citations": knowledge["citations"]}))
     finally:
         cluster.stop()

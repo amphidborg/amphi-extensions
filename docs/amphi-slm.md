@@ -169,6 +169,13 @@ The singular `SOURCE products` form remains supported for one source. The
 `SOURCES products,policies` form stores all source dependencies and records
 their individual revisions in the knowledge snapshot.
 
+Before using a knowledge snapshot, `ask` compares those recorded revisions
+with the current source revisions. If any source changed, `ask` fails with a
+stale-snapshot error until `REFRESH KNOWLEDGE` runs. Repeating refresh without
+source changes is a no-op and preserves the current knowledge revision. When a
+source changes, this MVP rebuilds the combined index as the next revision;
+partial chunk reuse is a later optimization.
+
 The persisted vector snapshot also stores an 8-bit sign-LSH bucket for each
 chunk. Retrieval first considers the matching bucket and one-bit neighbors; if
 that candidate set cannot satisfy `top_k`, it falls back to the full snapshot.

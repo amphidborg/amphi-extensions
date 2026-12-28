@@ -772,6 +772,36 @@ fn knowledge_source_names(knowledge: &Value) -> amphi_sdk::Result<Vec<String>> {
         .ok_or_else(|| error("XX000", "SLM knowledge source is absent"))
 }
 
+fn ensure_knowledge_current(knowledge: &Value) -> amphi_sdk::Result<()> {
+    let source_names = knowledge_source_names(knowledge)?;
+    let mut revisions = Vec::new();
+    for source_name in source_names {
+        let source = function_host(
+            "find_extension_object",
+            json!({"extension": "amphi_slm", "kind": "source", "schema": PUBLIC_SCHEMA, "name": source_name}),
+        )?;
+        if source.is_null() {
+            return Err(error("42704", "SLM knowledge source is absent"));
+        }
+        if field_text(&source, "status").as_deref() != Some("ready") {
+            return Err(error("55000", "SLM knowledge source is not ready"));
+        }
+        revisions.push(json!({
+            "source": source_name,
+            "revision": field_i64(&source, "revision").unwrap_or(0)
+        }));
+    }
+    let current = serde_json::to_string(&revisions)
+        .map_err(|value| error("XX000", format!("could not encode SLM source revisions: {value}")))?;
+    if field_text(knowledge, "source_revision").as_deref() != Some(current.as_str()) {
+        return Err(error(
+            "55000",
+            "SLM knowledge snapshot is stale; refresh the knowledge object",
+        ));
+    }
+    Ok(())
+}
+
 fn worker_call(socket: &str, request: amphi_slm_protocol::WorkerRequest) -> amphi_sdk::Result<Value> {
     let mut stream = UnixStream::connect(socket)
         .map_err(|value| error("08001", format!("SLM runtime is unavailable: {value}")))?;
@@ -815,6 +845,14 @@ fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::R
         text.push_str(&format!("Source {source_name}:\n"));
         text.push_str(&snapshot_text(&source_snapshot)?);
         source_revisions.push(json!({"source": source_name, "revision": field_i64(&source, "revision").unwrap_or(0)}));
+    }
+    let source_revision_value = serde_json::to_string(&source_revisions)
+        .map_err(|value| error("XX000", format!("could not encode SLM source revisions: {value}")))?;
+    if field_text(&knowledge, "status").as_deref() == Some("ready")
+        && field_text(&knowledge, "source_revision").as_deref() == Some(source_revision_value.as_str())
+        && field_text(&knowledge, "snapshot_uri").is_some_and(|value| !value.is_empty())
+    {
+        return Ok(());
     }
     let chunk_size = field_i64(&knowledge, "chunk_size").and_then(|v| usize::try_from(v).ok()).ok_or_else(|| error("XX000", "SLM knowledge chunk size is absent"))?;
     let overlap = field_i64(&knowledge, "overlap").and_then(|v| usize::try_from(v).ok()).ok_or_else(|| error("XX000", "SLM knowledge overlap is absent"))?;
@@ -861,7 +899,6 @@ fn refresh_knowledge(context: *const CommandContext, name: &str) -> amphi_sdk::R
     fs::write(&temporary, &bytes).map_err(|value| error("58030", format!("could not write SLM knowledge snapshot: {value}")))?;
     fs::rename(&temporary, &path).map_err(|value| error("58030", format!("could not publish SLM knowledge snapshot: {value}")))?;
     let chunk_count = payload.get("chunks").and_then(Value::as_array).map_or(0, Vec::len) as i64;
-    let source_revision_value = serde_json::to_string(&source_revisions).map_err(|value| error("XX000", format!("could not encode SLM source revisions: {value}")))?;
     let fields = updated_fields(&knowledge, &[("status", json!("ready")), ("snapshot_uri", json!(uri)), ("source_revision", json!(source_revision_value)), ("revision", json!(revision)), ("chunk_count", json!(chunk_count)), ("content_sha256", json!(hash))])?;
     host(context, "alter_object", json!({"oid": oid(&knowledge)?, "format_version": 1, "fields": fields, "dependencies": knowledge.get("dependencies").cloned().unwrap_or_else(|| json!([]))}))?;
     Ok(())
@@ -1199,6 +1236,7 @@ fn knowledge_context(
     if field_text(&knowledge, "model_name").as_deref() != Some(model) { return Err(error("42704", format!("SLM knowledge \"{knowledge_name}\" is not attached to model \"{model}\""))); }
     function_host("check_object_privilege", json!({"oid": oid(&knowledge)?, "privilege": "usage"}))?;
     if field_text(&knowledge, "status").as_deref() != Some("ready") { return Err(error("55000", "SLM knowledge has no ready snapshot")); }
+    ensure_knowledge_current(&knowledge)?;
     let uri = field_text(&knowledge, "snapshot_uri").ok_or_else(|| error("55000", "SLM knowledge has no snapshot"))?;
     let bytes = fs::read(resolve_store_file(&uri)?).map_err(|value| error("58P01", format!("could not read SLM knowledge snapshot: {value}")))?;
     let mut digest = sha2::Sha256::new(); digest.update(&bytes); let actual_hash = format!("{:x}", digest.finalize());
